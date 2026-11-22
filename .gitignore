@@ -1,4 +1,5 @@
 .idea
+.venv/
 src/agent/__pycache__
 src/transformers/__pycache__
 src/ui/__pycache__

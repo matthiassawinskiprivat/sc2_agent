@@ -1,0 +1,68 @@
+# Zergling rush opening. Switches to roach_transition when a Terran wall is seen.
+name: ling_rush
+switch:
+  when:
+    enemy_walled: true
+  to: roach_transition
+  cooldown_loops: 500
+
+goals:
+  - id: mine
+    type: mine_all
+
+  - id: mine_gas
+    type: mine_gas
+    worker_count: 0
+
+  - id: supply
+    type: supply_buffer
+    min_left: 2
+
+  - id: drones
+    type: have
+    unit: DRONE
+    count: 16
+
+  - id: pool
+    type: have
+    unit: SPAWNINGPOOL
+    count: 1
+    after:
+      ready:
+        DRONE: 14
+
+  - id: overlords
+    type: have
+    unit: OVERLORD
+    count: 3
+    after:
+      ready:
+        DRONE: 14
+
+  - id: queen
+    type: have
+    unit: QUEEN
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+
+  - id: inject
+    type: inject
+    after:
+      ready:
+        QUEEN: 1
+
+  - id: lings
+    type: have
+    unit: ZERGLING
+    count: 12
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+
+  - id: attack
+    type: attack_main
+    when:
+      ready:
+        ZERGLING: 12

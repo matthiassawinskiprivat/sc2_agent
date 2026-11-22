@@ -1,0 +1,75 @@
+# Fallback when ling rush is blocked (e.g. Terran wall). Gas + Roach Warren.
+name: roach_transition
+switch:
+  when: {}
+  cooldown_loops: 500
+
+goals:
+  - id: mine
+    type: mine_all
+
+  - id: supply
+    type: supply_buffer
+    min_left: 2
+
+  - id: drones
+    type: have
+    unit: DRONE
+    count: 18
+
+  - id: pool
+    type: have
+    unit: SPAWNINGPOOL
+    count: 1
+
+  - id: extractor
+    type: have
+    unit: EXTRACTOR
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+
+  - id: mine_gas
+    type: mine_gas
+    worker_count: 3
+    after:
+      ready:
+        EXTRACTOR: 1
+
+  - id: warren
+    type: have
+    unit: ROACHWARREN
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        EXTRACTOR: 1
+
+  - id: queen
+    type: have
+    unit: QUEEN
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+
+  - id: inject
+    type: inject
+    after:
+      ready:
+        QUEEN: 1
+
+  - id: roaches
+    type: have
+    unit: ROACH
+    count: 8
+    after:
+      ready:
+        ROACHWARREN: 1
+
+  - id: attack
+    type: attack_main
+    when:
+      ready:
+        ROACH: 8
