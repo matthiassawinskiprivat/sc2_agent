@@ -1,0 +1,182 @@
+# Protoss 1-base contain: empty natural → DEFEND there; leftover lings run-by.
+# Economy owned by economy_planner pipeline (milestones.py):
+#   ~12 drones → bank 300 → natural → 16 minerals/base → warren 150/0 (then gas for Roaches)
+#   → 20 Roaches → lair → glial / burrow / claws → 3rd → mass Roaches.
+# Combat targets/modes owned by army_planner; defend_natural + attack_main are gates.
+# YAML keeps structures / research / expand / attack; no hard drone gates.
+name: roach_contain
+switch:
+  when: {}
+  cooldown_loops: 500
+
+goals:
+  - id: mine
+    type: mine_all
+
+  - id: supply
+    type: supply_buffer
+    min_left: 4
+
+  - id: contain_natural
+    type: defend_natural
+    priority: 50
+
+  - id: pool
+    type: have
+    unit: SPAWNINGPOOL
+    count: 1
+
+  - id: extractor
+    type: have
+    unit: EXTRACTOR
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    priority: 15
+
+  # Gas workers only after mineral saturate + warren (planner owns quota).
+  - id: mine_gas
+    type: mine_gas
+    worker_count: 3
+    after:
+      ready:
+        EXTRACTOR: 1
+        ROACHWARREN: 1
+    when:
+      townhall_gte: 2
+    priority: 40
+
+  - id: expand_natural
+    type: expand_map
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    when:
+      townhall_lt: 2
+    priority: 10
+
+  - id: warren
+    type: have
+    unit: ROACHWARREN
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        EXTRACTOR: 1
+    when:
+      townhall_gte: 2
+    priority: 12
+
+  - id: lair
+    type: have
+    unit: LAIR
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        ROACHWARREN: 1
+    when:
+      townhall_gte: 2
+      ready:
+        ROACH: 20
+    priority: 12
+
+  - id: extractors_three
+    type: have
+    unit: EXTRACTOR
+    count: 3
+    after:
+      ready:
+        ROACHWARREN: 1
+    when:
+      townhall_gte: 2
+      minerals_gte: 75
+      ready:
+        ROACH: 20
+    priority: 13
+
+  - id: glial
+    type: research
+    upgrade: GLIALRECONSTITUTION
+    after:
+      ready:
+        LAIR: 1
+        ROACHWARREN: 1
+    when:
+      townhall_gte: 2
+    priority: 12
+
+  - id: burrow
+    type: research
+    upgrade: BURROW
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    when:
+      townhall_gte: 2
+      upgrade_started: GLIALRECONSTITUTION
+    priority: 14
+
+  - id: tunneling_claws
+    type: research
+    upgrade: TUNNELINGCLAWS
+    after:
+      ready:
+        LAIR: 1
+        ROACHWARREN: 1
+    when:
+      townhall_gte: 2
+      upgrade: GLIALRECONSTITUTION
+      upgrade_started: BURROW
+    priority: 14
+
+  # After warren + 20 Roaches (pipeline: lair/upgrades then 3rd). Never race
+  # warren via pending-only total ROACHWARREN + higher priority.
+  - id: expand_third
+    type: expand_map
+    after:
+      ready:
+        ROACHWARREN: 1
+        ROACH: 20
+    when:
+      townhall_gte: 2
+      townhall_lt: 3
+      minerals_gte: 300
+    priority: 15
+
+  - id: queens_per_base
+    type: have
+    unit: QUEEN
+    count: 1
+    count_from: HATCHERY
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    when:
+      minerals_gte: 150
+    priority: 15
+
+  - id: inject
+    type: inject
+    after:
+      ready:
+        QUEEN: 1
+    priority: 19
+
+  - id: army
+    type: compose
+    units: [ROACH]
+    after:
+      ready:
+        ROACHWARREN: 1
+    priority: 14
+
+  # Full push once the Roach ball is real. 60 was unreachable at 200/200 with
+  # saturated drones (replay tip-12 forever at ~55 Roaches). 40 + supply-block
+  # override in the kernel (L20) so a maxed army always commits together.
+  - id: attack
+    type: attack_main
+    when:
+      ready:
+        ROACH: 40

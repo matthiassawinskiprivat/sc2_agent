@@ -1,68 +1,301 @@
-# Zergling rush opening. Switches to roach_transition when a Terran wall is seen.
+# Classic speed-ling timing rush:
+# 1) No early drones — spend the opening minerals on Extractor first
+# 2) Spawning Pool immediately after extractor is started
+# 3) 3 drones on gas → bank 100 → Metabolic Boost ASAP
+# 4) First Overlord once pool is started; then Lings (no hard cap)
+# 5) First Lings dive the enemy MAIN for workers (force_forward); attack
+#    drones as soon as any ling reaches them (do not wait for the pack).
+# 6) Enemy expanded (FE) → stay on the ling flood (no roach/bane switch).
+#    Attack with **all** Lings (no tip-2); compose Lings only (no drone
+#    rebuild/saturate); spend minerals on own expand + Queens + more Lings.
+# 7) 1-base Zealot/Adept/Roaches OR ZvZ enemy Lings roughly as many as ours
+#    OR Queen + drones with <12 own Lings → peel to run-by immediately
+#    (even mid mineral-line); never stay to fight them / tip-feed 2s into
+#    their army. Switch eco (contain / roach / bane).
+# 8) Spy enemy Roach Warren → switch to roach_transition immediately (L30).
+# 9) After speed: Queen / inject / natural / drone saturate while the timing
+#    runs; gas OFF until the timing is over.
+# 10) At 100 lings OR after tech switch: 2nd gas, Roach Warren / Baneling Nest
+# Wall → bane immediately (timing cannot connect).
 name: ling_rush
 switch:
-  when:
-    enemy_walled: true
-  to: roach_transition
   cooldown_loops: 500
+  rules:
+    - when:
+        enemy_walled: true
+      to: bane_transition
+    # Spy Roach Warren → transition immediately (even mid-dive / before wave).
+    - when:
+        enemy_roach_warren: true
+      to: roach_transition
+    # 1-base hard defense only — if they already took an expo, keep flooding.
+    # Includes ZvZ when enemy Lings are roughly as many as ours (L27) and
+    # Queen + nearby drones with too few Lings (L29).
+    - when:
+        enemy_hard_defense: true
+        enemy_expanded: false
+        enemy_race: Protoss
+        enemy_natural_empty: true
+      to: roach_contain
+    - when:
+        enemy_hard_defense: true
+        enemy_expanded: false
+        enemy_race: Terran
+      to: bane_transition
+    - when:
+        enemy_hard_defense: true
+        enemy_expanded: false
+        enemy_race: Zerg
+      to: roach_transition
+    - when:
+        enemy_hard_defense: true
+        enemy_expanded: false
+      to: roach_transition
+    # Soft wipe after the wave left home → tech switch (1-base only).
+    - when:
+        timing_wave_sent: true
+        army_crushed: true
+        enemy_expanded: false
+        enemy_race: Terran
+      to: bane_transition
+    - when:
+        timing_wave_sent: true
+        army_crushed: true
+        enemy_expanded: false
+      to: roach_transition
 
 goals:
   - id: mine
     type: mine_all
 
-  - id: mine_gas
-    type: mine_gas
-    worker_count: 0
-
-  - id: supply
-    type: supply_buffer
-    min_left: 2
-
-  - id: drones
+  # Opening: gas first (no drone train until later saturate).
+  - id: extractor
     type: have
-    unit: DRONE
-    count: 16
+    unit: EXTRACTOR
+    count: 1
+    when:
+      minerals_gte: 75
+    priority: 11
 
+  # Pool ASAP once the extractor is started.
   - id: pool
     type: have
     unit: SPAWNINGPOOL
     count: 1
     after:
-      ready:
-        DRONE: 14
+      total:
+        EXTRACTOR: 1
+    priority: 8
 
-  - id: overlords
+  # First extra OL (start has 1): queue once pool is started.
+  - id: first_overlord
     type: have
     unit: OVERLORD
-    count: 3
+    count: 2
+    after:
+      total:
+        SPAWNINGPOOL: 1
+    priority: 6
+
+  # Exactly 3 gas drones until 100 vespene is banked (then back to minerals).
+  - id: mine_gas
+    type: mine_gas
+    worker_count: 3
     after:
       ready:
-        DRONE: 14
+        EXTRACTOR: 1
+    when:
+      upgrade_not_started: ZERGLINGMOVEMENTSPEED
+      vespene_lt: 100
+    priority: 40
 
-  - id: queen
-    type: have
-    unit: QUEEN
-    count: 1
+  # Pull off gas only while banking the 100 for Metabolic Boost.
+  - id: mine_gas_off_banked
+    type: mine_gas
+    worker_count: 0
+    when:
+      vespene_gte: 100
+      upgrade_not_started: ZERGLINGMOVEMENTSPEED
+    priority: 41
+
+  # After speed: stay OFF gas through the timing — minerals for lings/drones.
+  # Dual-gas / nest come only at 100 lings or after a tech switch (iter21–30
+  # banked 2k unused gas and starved the rush).
+  - id: mine_gas_after_speed
+    type: mine_gas
+    worker_count: 0
+    after:
+      ready:
+        EXTRACTOR: 1
+    when:
+      upgrade: ZERGLINGMOVEMENTSPEED
+    priority: 42
+
+  - id: ling_speed
+    type: research
+    upgrade: ZERGLINGMOVEMENTSPEED
     after:
       ready:
         SPAWNINGPOOL: 1
+        EXTRACTOR: 1
+    when:
+      vespene_gte: 100
+    priority: 16
+
+  - id: supply_after_pool
+    type: supply_buffer
+    min_left: 6
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+      total:
+        OVERLORD: 2
+    priority: 0
+
+  - id: army
+    type: compose
+    units: [ZERGLING]
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    priority: 14
+
+  # First lings: ATTACK gate — planner dives MAIN until Zealot/Adept, then
+  # tip/3rd run-by peel (combat never fights Zealots head-on).
+  - id: early_expo_scout
+    type: attack_main
+    after:
+      ready:
+        ZERGLING: 1
+    priority: 45
+
+  # After the timing wave is out (≥12 Lings): rebuild drones so a failed
+  # push is not stuck on 9 workers forever. Must NOT run before the first
+  # attack (iter1 delayed the timing → 2/27 WR). Skip when FE spotted — L5
+  # floods Lings only.
+  - id: drones_rebuild
+    type: have
+    unit: DRONE
+    count: 14
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        ZERGLING: 12
+    when:
+      upgrade_started: ZERGLINGMOVEMENTSPEED
+      enemy_expanded: false
+    priority: 13
+
+  - id: queens_per_base
+    type: have
+    unit: QUEEN
+    count: 1
+    count_from: HATCHERY
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        ZERGLING: 6
+    when:
+      upgrade_started: ZERGLINGMOVEMENTSPEED
+      minerals_gte: 150
+    priority: 13
 
   - id: inject
     type: inject
     after:
       ready:
         QUEEN: 1
+    priority: 19
 
-  - id: lings
-    type: have
-    unit: ZERGLING
-    count: 12
+  # Own natural in parallel with Queens — spend the mineral bank while
+  # flooding Lings (especially when the enemy already expanded).
+  - id: expand_map
+    type: expand_map
     after:
       ready:
         SPAWNINGPOOL: 1
+        ZERGLING: 6
+    when:
+      upgrade_started: ZERGLINGMOVEMENTSPEED
+      minerals_gte: 300
+    priority: 12
 
+  - id: drones_saturate
+    type: have
+    unit: DRONE
+    count: 22
+    count_per: HATCHERY
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    when:
+      upgrade_started: ZERGLINGMOVEMENTSPEED
+      minerals_gte: 350
+      enemy_expanded: false
+    priority: 28
+
+  # Second geyser only once the ling flood is established (or after switch).
+  - id: extractors_dual_home
+    type: have
+    unit: EXTRACTOR
+    count: 2
+    after:
+      ready:
+        EXTRACTOR: 1
+        SPAWNINGPOOL: 1
+        ZERGLING: 100
+    when:
+      minerals_gte: 75
+    priority: 12
+
+  - id: mine_gas_dual
+    type: mine_gas
+    worker_count: 6
+    after:
+      ready:
+        EXTRACTOR: 2
+    when:
+      upgrade: ZERGLINGMOVEMENTSPEED
+    priority: 43
+
+  - id: extractors_per_base
+    type: have
+    unit: EXTRACTOR
+    count: 2
+    count_per: HATCHERY
+    after:
+      ready:
+        EXTRACTOR: 1
+        SPAWNINGPOOL: 1
+        HATCHERY: 2
+        ZERGLING: 100
+    when:
+      minerals_gte: 75
+    priority: 15
+
+  # Tech before army compose (14) — otherwise warren is starved by lings.
+  - id: warren
+    type: have
+    unit: ROACHWARREN
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        ZERGLING: 100
+    priority: 12
+
+  - id: army_tech
+    type: compose
+    units: [ROACH, ZERGLING]
+    after:
+      ready:
+        ROACHWARREN: 1
+    priority: 14
+
+  # Timing attack: leave once speed is done and 6 Zerglings are out.
   - id: attack
     type: attack_main
     when:
+      upgrade: ZERGLINGMOVEMENTSPEED
       ready:
-        ZERGLING: 12
+        ZERGLING: 6

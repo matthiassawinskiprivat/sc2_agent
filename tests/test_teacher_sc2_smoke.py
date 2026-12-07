@@ -9,7 +9,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SC2_DEFAULT = Path("/Applications/StarCraft II")
-MAP_PATH = ROOT / "train" / "maps" / "ladder" / "build_agent" / "AbyssalReefAIE.SC2Map"
+MAP_PATH = ROOT / "train" / "maps" / "ladder" / "AbyssalReefAIE.SC2Map"
 
 
 def _sc2_ready() -> bool:

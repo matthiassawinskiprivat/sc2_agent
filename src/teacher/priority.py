@@ -8,8 +8,11 @@ from typing import List, Optional, Sequence
 from src.teacher.goals import Gap
 
 # Standing kinds are always re-applied; macro kinds are one action per tick.
-STANDING_KINDS = frozenset({"ATTACK", "DEFEND", "MINE", "MINE_GAS"})
-MACRO_KINDS = frozenset({"BUILD", "TRAIN", "INJECT", "SUPPLY"})
+# INJECT is standing so Queen energy never permanently blocks Hatch / tech.
+STANDING_KINDS = frozenset({"ATTACK", "DEFEND", "MINE", "MINE_GAS", "INJECT"})
+MACRO_KINDS = frozenset(
+    {"BUILD", "TRAIN", "MORPH", "SUPPLY", "RESEARCH", "EXPAND"}
+)
 
 
 @dataclass

@@ -1,8 +1,11 @@
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Optional, Set
+from typing import Optional, Set, TYPE_CHECKING
 from sc2.ids.unit_typeid import UnitTypeId
 from sc2.position import Point2
+
+if TYPE_CHECKING:
+    from sc2.ids.upgrade_id import UpgradeId
 
 class CommandType(Enum):
     """
@@ -19,6 +22,7 @@ class CommandType(Enum):
     MINE = auto()      # Economy: Assign N workers near a region to mine minerals
     MINE_GAS = auto()  # Economy: Assign N workers near a region onto extractors
     INJECT = auto()    # Economy: Queen inject larva into a hatch/lair/hive
+    RESEARCH = auto()  # Economy: Research an upgrade from a structure
 
 
 # Queen InjectLarva energy cost (SC2).
@@ -49,6 +53,9 @@ class Command:
     ``INJECT`` is a macro command: the build sub-agent must select a queen and
     a townhall cell; it completes when InjectLarva is successfully issued.
 
+    ``RESEARCH`` researches ``upgrade_id`` (e.g. Zergling speed) from the
+    matching structure when affordable and not already pending/complete.
+
     Commands are either executable when prerequisites hold (e.g. pool ready for
     TRAIN ZERGLING) or invalid — there is no urgency flag. Invalid manager
     emissions are a manager-level concern (negative reward), not a sub-agent flag.
@@ -58,6 +65,9 @@ class Command:
     # -- Payload --
     # For BUILD/TRAIN/EXPAND: structure or unit to produce (UnitTypeId).
     unit_type_id: Optional[UnitTypeId] = None
+
+    # For RESEARCH: upgrade to research (UpgradeId).
+    upgrade_id: Optional["UpgradeId"] = None
 
     # For ATTACK/DEFEND/BUILD/EXPAND/MINE/MINE_GAS/INJECT: Where?
     # Note: This might be a "Coarse" location (center of a 16x16 grid cell).
@@ -82,6 +92,23 @@ class Command:
     # Optional squad id for ATTACK/DEFEND grouping.
     squad_id: Optional[str] = None
 
+    # Army planner: True = accept fights vs combatants; False = harass /
+    # peel when outmatched (do not begin all-in). None = legacy controller.
+    engage_army: Optional[bool] = None
+
+    # Expo watch / harass tip: only this many bodies go to ``target_pos``;
+    # the rest hold at ``hold_pos`` (own ramp by default). None = full army.
+    detachment_size: Optional[int] = None
+    hold_pos: Optional[Point2] = None
+    # When True with ``hold_pos``: rest stages forward (e.g. enemy 3rd) and
+    # run-bys workers when their army leaves home — do not override with ramp.
+    rest_forward: bool = False
+    # ling_rush worker dive: never wave-hold / fall back to own main; combat
+    # moves straight to the enemy MAIN then kills workers (not the natural).
+    force_forward: bool = False
+    # L5 FE flood onto the natural: fight defending army (do not only chew TH).
+    flood_expanded: bool = False
+
     @property
     def is_combat(self) -> bool:
         return self.command_type in {CommandType.ATTACK, CommandType.DEFEND, CommandType.SCOUT, CommandType.DROP}
@@ -93,6 +120,7 @@ class Command:
             CommandType.TRAIN,
             CommandType.EXPAND,
             CommandType.INJECT,
+            CommandType.RESEARCH,
         }
 
     @property

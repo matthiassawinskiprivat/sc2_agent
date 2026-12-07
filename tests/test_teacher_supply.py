@@ -1,0 +1,117 @@
+"""Dynamic Overlord count from larva / bank / next unit."""
+
+from __future__ import annotations
+
+from src.teacher.goals import Goal, GoalType, gaps_from_strategy
+from src.teacher.modules.commands_from_gaps import command_from_macro_gap
+from src.teacher.supply import (
+    infer_next_army_unit,
+    overlords_to_build,
+)
+from src.teacher.world_state import WorldState
+from sc2.ids.unit_typeid import UnitTypeId
+
+
+def test_infer_next_unit_from_tech():
+    assert (
+        infer_next_army_unit(WorldState(structure_counts={"ROACHWARREN": 1}))
+        == "ROACH"
+    )
+    assert (
+        infer_next_army_unit(WorldState(structure_counts={"SPAWNINGPOOL": 1}))
+        == "ZERGLING"
+    )
+    assert infer_next_army_unit(WorldState()) == "DRONE"
+
+
+def test_no_overlords_when_supply_covers_larva_dump():
+    world = WorldState(
+        minerals=400,
+        vespene=100,
+        larva=3,
+        supply_left=20,
+        structure_counts={"ROACHWARREN": 1, "SPAWNINGPOOL": 1},
+    )
+    assert overlords_to_build(world, min_left=4) == 0
+
+
+def test_queues_multiple_overlords_ahead_of_roach_dump():
+    """8 larva + Roach bank + low supply → several OLs, not a single trickle."""
+    world = WorldState(
+        minerals=2000,
+        vespene=500,
+        larva=8,
+        supply_left=2,
+        structure_counts={"ROACHWARREN": 1, "SPAWNINGPOOL": 1},
+        pending_counts={},
+    )
+    n = overlords_to_build(world, min_left=4)
+    assert n >= 2
+    assert n <= 4
+
+
+def test_counts_pending_overlords_toward_buffer():
+    world = WorldState(
+        minerals=2000,
+        vespene=500,
+        larva=8,
+        supply_left=2,
+        structure_counts={"ROACHWARREN": 1},
+        pending_counts={"OVERLORD": 2},  # +16 supply incoming
+    )
+    # With 2 pending, may need fewer (or zero) new OLs than with none.
+    with_pending = overlords_to_build(world, min_left=4)
+    world_no = WorldState(
+        minerals=2000,
+        vespene=500,
+        larva=8,
+        supply_left=2,
+        structure_counts={"ROACHWARREN": 1},
+        pending_counts={},
+    )
+    without = overlords_to_build(world_no, min_left=4)
+    assert with_pending < without
+
+
+def test_supply_gap_deficit_matches_calculation():
+    world = WorldState(
+        minerals=1500,
+        vespene=400,
+        larva=8,
+        supply_left=0,
+        structure_counts={"ROACHWARREN": 1, "SPAWNINGPOOL": 1},
+    )
+    goals = [Goal(id="supply", type=GoalType.SUPPLY_BUFFER, min_left=4, priority=0)]
+    gaps = gaps_from_strategy(world, goals)
+    assert gaps
+    assert gaps[0].kind == "SUPPLY"
+    assert gaps[0].deficit == overlords_to_build(world, min_left=4)
+    assert gaps[0].deficit >= 2
+
+
+def test_supply_command_uses_deficit_count():
+    world = WorldState(minerals=500, larva=3, supply_left=0)
+    from src.teacher.goals import Gap
+
+    gap = Gap(
+        goal_id="supply",
+        kind="SUPPLY",
+        unit="OVERLORD",
+        deficit=3,
+        priority=0,
+    )
+    cmd = command_from_macro_gap(gap, world)
+    assert cmd is not None
+    assert cmd.unit_type_id == UnitTypeId.OVERLORD
+    assert cmd.count == 3
+
+
+def test_cannot_queue_overlords_without_minerals():
+    world = WorldState(
+        minerals=50,
+        vespene=400,
+        larva=8,
+        supply_left=0,
+        structure_counts={"ROACHWARREN": 1},
+    )
+    assert overlords_to_build(world, min_left=4) == 0

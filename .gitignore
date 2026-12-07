@@ -28,3 +28,9 @@ tools/stormlib_dll.zip
 tools/storm_release.json
 train/maps/**/*.SC2Map.bak
 train/maps/**/*.SC2Map.bak2
+
+# Teacher / matrix runs — local only (never commit)
+artifacts/
+replays/
+*.SC2Replay
+imitation_learning/replays_raw/

@@ -1,0 +1,239 @@
+# Mid-game vs Terran (wall or crushed ling wave): Baneling Nest + spend
+# resources on the best matchup (Banelings vs Marines, Lings vs Marauders, …).
+# No hard army caps — produce until supply/larva/gas run out.
+# Keep expanding / queens / drones so minerals do not bank unused on one base.
+# After crush: Lair → Centrifugal Hooks; combat releases on Baneling rebound
+# (not Roach-only). Excess gas is bled by the executor (>1000 → pull off).
+name: bane_transition
+switch:
+  when: {}
+  cooldown_loops: 500
+
+goals:
+  - id: mine
+    type: mine_all
+
+  - id: supply
+    type: supply_buffer
+    min_left: 4
+
+  # 16 mineral + 3 gas = 19 drones (gas reserved via mine_gas).
+  - id: drones
+    type: have
+    unit: DRONE
+    count: 19
+    priority: 25
+
+  - id: pool
+    type: have
+    unit: SPAWNINGPOOL
+    count: 1
+
+  - id: extractor
+    type: have
+    unit: EXTRACTOR
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    priority: 15
+
+  # Dual gas ASAP — Baneling morphs are 25 gas each; iter3 froze at 22g
+  # with one trio after the nest spend and never morphing.
+  - id: mine_gas
+    type: mine_gas
+    worker_count: 3
+    after:
+      ready:
+        EXTRACTOR: 1
+    priority: 40
+
+  - id: mine_gas_dual_early
+    type: mine_gas
+    worker_count: 6
+    after:
+      ready:
+        EXTRACTOR: 2
+    priority: 41
+
+  # Tech before army (14) and dual-gas (13). Prio 11 matches ling_rush so the
+  # nest keeps winning the macro slot after the strategy switch.
+  - id: baneling_nest
+    type: have
+    unit: BANELINGNEST
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        EXTRACTOR: 1
+    priority: 11
+
+  # Baneling speed needs Lair (burnysc2: CENTRIFICALHOOKS).
+  - id: lair
+    type: have
+    unit: LAIR
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        BANELINGNEST: 1
+        HATCHERY: 1
+    when:
+      minerals_gte: 150
+      vespene_gte: 100
+    priority: 12
+
+  - id: baneling_speed
+    type: research
+    upgrade: CENTRIFICALHOOKS
+    after:
+      ready:
+        LAIR: 1
+        BANELINGNEST: 1
+    when:
+      minerals_gte: 150
+      vespene_gte: 100
+    priority: 15
+
+  - id: queens_per_base
+    type: have
+    unit: QUEEN
+    count: 1
+    count_from: HATCHERY
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    when:
+      minerals_gte: 150
+    priority: 18
+
+  # Extra queen per hatch when minerals bank — larva is the bottleneck.
+  - id: queens_bank_spend
+    type: have
+    unit: QUEEN
+    count: 2
+    count_from: HATCHERY
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        QUEEN: 1
+    when:
+      minerals_gte: 500
+    priority: 16
+
+  # Standing inject — does not compete with Hatch / Nest for the macro slot.
+  - id: inject
+    type: inject
+    after:
+      ready:
+        QUEEN: 1
+    priority: 19
+
+  # Hatch does not use larva; army still wins while producible (prio 14).
+  - id: expand_map
+    type: expand_map
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        QUEEN: 1
+    when:
+      minerals_gte: 300
+    priority: 17
+
+  # High mineral bank → take the next base before idle 2k minerals.
+  - id: expand_bank_spend
+    type: expand_map
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    when:
+      minerals_gte: 800
+    priority: 10
+
+  - id: drones_saturate
+    type: have
+    unit: DRONE
+    count: 22
+    count_per: HATCHERY
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        BANELINGNEST: 1
+    when:
+      minerals_gte: 350
+    priority: 28
+
+  # Second geyser as soon as the first is up — nest can wait one drone;
+  # Baneling gas cannot wait for the nest (iter3: nest@3:15, gas stuck 22).
+  - id: extractors_dual_home
+    type: have
+    unit: EXTRACTOR
+    count: 2
+    after:
+      ready:
+        EXTRACTOR: 1
+        SPAWNINGPOOL: 1
+    when:
+      minerals_gte: 75
+    priority: 13
+
+  - id: extractors_per_base
+    type: have
+    unit: EXTRACTOR
+    count: 2
+    count_per: HATCHERY
+    after:
+      ready:
+        BANELINGNEST: 1
+        EXTRACTOR: 1
+        HATCHERY: 2
+    when:
+      minerals_gte: 75
+    priority: 15
+
+  - id: mine_gas_dual
+    type: mine_gas
+    worker_count: 6
+    after:
+      ready:
+        EXTRACTOR: 2
+    priority: 40
+
+  - id: mine_gas_quad
+    type: mine_gas
+    worker_count: 12
+    after:
+      ready:
+        EXTRACTOR: 4
+    priority: 40
+
+  # Lings via larva (macro). Baneling morph is forced every frame in the
+  # executor when nest+gas are up — a BANELING-only compose gap starved larva
+  # forever when morph failed (iter9: 440m/42g, army stuck at 29).
+  - id: army
+    type: compose
+    units: [ZERGLING, BANELING]
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    priority: 14
+
+  # Keep pressure while Banelings morph (do not wait for a full wedge).
+  - id: attack_rebuild
+    type: attack_main
+    when:
+      ready:
+        BANELINGNEST: 1
+        ZERGLING: 8
+
+  - id: attack
+    type: attack_main
+    when:
+      ready:
+        ZERGLING: 12
+
+  - id: attack_baneling_wedge
+    type: attack_main
+    when:
+      ready:
+        BANELING: 4

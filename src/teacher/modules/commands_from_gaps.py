@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import List, Optional, Sequence
 
 from sc2.ids.unit_typeid import UnitTypeId
+from sc2.ids.upgrade_id import UpgradeId
 from sc2.position import Point2
 
 from src.agent.commands import Command, CommandType
@@ -18,6 +19,12 @@ def _unit_type(name: Optional[str]) -> Optional[UnitTypeId]:
     return UnitTypeId[name.upper()]
 
 
+def _upgrade_type(name: Optional[str]) -> Optional[UpgradeId]:
+    if not name:
+        return None
+    return UpgradeId[name.upper()]
+
+
 def _point(xy: Optional[tuple]) -> Optional[Point2]:
     if xy is None:
         return None
@@ -29,7 +36,7 @@ def command_from_macro_gap(gap: Gap, world: WorldState) -> Optional[Command]:
         return Command(
             command_type=CommandType.TRAIN,
             unit_type_id=UnitTypeId.OVERLORD,
-            count=1,
+            count=max(1, int(gap.deficit or 1)),
         )
     if gap.kind == "BUILD":
         return Command(
@@ -37,7 +44,13 @@ def command_from_macro_gap(gap: Gap, world: WorldState) -> Optional[Command]:
             unit_type_id=_unit_type(gap.unit),
             target_pos=_point(world.own_start),
         )
-    if gap.kind == "TRAIN":
+    if gap.kind == "EXPAND":
+        return Command(
+            command_type=CommandType.EXPAND,
+            unit_type_id=UnitTypeId.HATCHERY,
+            target_pos=_point(world.own_start),
+        )
+    if gap.kind in ("TRAIN", "MORPH"):
         return Command(
             command_type=CommandType.TRAIN,
             unit_type_id=_unit_type(gap.unit),
@@ -47,6 +60,11 @@ def command_from_macro_gap(gap: Gap, world: WorldState) -> Optional[Command]:
         return Command(
             command_type=CommandType.INJECT,
             target_pos=_point(world.own_start),
+        )
+    if gap.kind == "RESEARCH":
+        return Command(
+            command_type=CommandType.RESEARCH,
+            upgrade_id=_upgrade_type(gap.upgrade),
         )
     return None
 
@@ -71,19 +89,26 @@ def commands_from_standing_gaps(
                 worker_count=None,
             )
         )
-    if "MINE_GAS" in by_kind:
-        gap = by_kind["MINE_GAS"]
-        goal: Optional[Goal] = goals_by_id.get(gap.goal_id)
-        workers = 0
-        if goal is not None and goal.worker_count is not None:
-            workers = int(goal.worker_count)
+    # Several mine_gas goals can be open at once (1 / 2 / 4 extractors). Prefer
+    # the highest worker_count — last-by-priority used to keep dual (6) over
+    # quad (12) and leave half the extractors empty.
+    mine_gas_gaps = [g for g in gaps if g.kind == "MINE_GAS"]
+    if mine_gas_gaps:
+        def _gas_workers(gap: Gap) -> int:
+            goal: Optional[Goal] = goals_by_id.get(gap.goal_id)
+            if goal is not None and goal.worker_count is not None:
+                return int(goal.worker_count)
+            return 0
+
+        best = max(mine_gas_gaps, key=_gas_workers)
         out.append(
             Command(
                 command_type=CommandType.MINE_GAS,
                 target_pos=_point(world.own_start),
-                worker_count=workers,
+                worker_count=_gas_workers(best),
             )
         )
+    # Prefer ATTACK over DEFEND when both fire (e.g. contain → 60-Roach push).
     if "ATTACK" in by_kind:
         out.append(
             Command(
@@ -91,10 +116,19 @@ def commands_from_standing_gaps(
                 target_pos=_point(world.enemy_start) or _point(world.own_start),
             )
         )
-    if "DEFEND" in by_kind:
+    elif "DEFEND" in by_kind:
+        # Contain / hold: enemy natural when known, else own start.
+        defend_pos = _point(world.enemy_natural) or _point(world.own_start)
         out.append(
             Command(
                 command_type=CommandType.DEFEND,
+                target_pos=defend_pos,
+            )
+        )
+    if "INJECT" in by_kind:
+        out.append(
+            Command(
+                command_type=CommandType.INJECT,
                 target_pos=_point(world.own_start),
             )
         )

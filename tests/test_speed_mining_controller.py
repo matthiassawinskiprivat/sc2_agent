@@ -463,14 +463,359 @@ def test_speed_mining_caps_gas_cycle_when_returner_pushes_over_quota():
         await ctrl.step(bot, {1, 2, 3, 4})
 
         assert len(ctrl._gas_workers) == 3
-        # The farthest / lowest-priority excess must be pulled to minerals.
+        # Prefer releasing an empty gas drone — never interrupt the returner.
         pulled = [
             w
-            for w in bot.workers
+            for w in on_ext
             if w.gather.called and w.gather.call_args[0][0] is mineral
         ]
         assert len(pulled) == 1
         assert int(pulled[0].tag) not in ctrl._gas_workers
+        assert not (
+            ret.gather.called and ret.gather.call_args[0][0] is mineral
+        )
+
+    asyncio.run(_run())
+
+
+def test_zero_gas_quota_delivers_vespene_before_minerals():
+    """Pulled gas drones with cargo must return first — no hatch↔mineral zigzag."""
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 0
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+        bot.vespene_geyser = []
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        extractor = MagicMock()
+        extractor.tag = 55
+        extractor.position = Point2((3.0, 3.0))
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([extractor])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        # Mid-return after quota drops (100 gas banked).
+        w = _make_worker(
+            1,
+            Point2((1.5, 1.5)),
+            is_idle=False,
+            is_returning=False,
+            orders=[MagicMock()],
+            order_target=55,
+        )
+        w.is_carrying_vespene = True
+        w.is_carrying_resource = True
+        w.is_gathering = False
+        bot.workers = [w]
+
+        ctrl = SpeedMiningController()
+        ctrl._gas_workers.add(1)
+        await ctrl.step(bot, {1})
+
+        assert ctrl._gas_workers == set()
+        assert not w.gather.called
+        # Return boost / SMART to townhall — not a mineral gather.
+        assert bot.do.called
+
+        # After cargo drop: empty drone finally goes to minerals (gather or boost).
+        w.is_carrying_vespene = False
+        w.is_carrying_resource = False
+        w.is_returning = False
+        w.is_idle = True
+        w.orders = []
+        w.order_target = None
+        w.gather.reset_mock()
+        w.move.reset_mock()
+        bot.do.reset_mock()
+        await ctrl.step(bot, {1})
+        assert w.gather.called or w.move.called
+
+    asyncio.run(_run())
+
+
+def test_sticky_gas_does_not_recruit_while_slot_temporarily_missing():
+    """Regression: drone missing one frame must not free a slot for a 4th."""
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 3
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+        bot.vespene_geyser = []
+
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        extractor = MagicMock()
+        extractor.tag = 55
+        extractor.position = Point2((3.0, 3.0))
+        extractor.assigned_harvesters = 2
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([extractor])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        a = _make_worker(
+            1, Point2((3.0, 3.0)), is_gathering=True, orders=[MagicMock()], order_target=55
+        )
+        b = _make_worker(
+            2, Point2((3.1, 3.0)), is_gathering=True, orders=[MagicMock()], order_target=55
+        )
+        # Tag 3 is sticky but absent from bot.workers this frame (inside extractor).
+        mineral_drone = _make_worker(
+            4, Point2((5.0, 0.0)), is_gathering=True, orders=[MagicMock()], order_target=10
+        )
+        bot.workers = [a, b, mineral_drone]
+
+        ctrl = SpeedMiningController()
+        ctrl._gas_workers = {1, 2, 3}
+        await ctrl.step(bot, {1, 2, 4})
+
+        assert ctrl._gas_workers == {1, 2, 3}
+        assert 4 not in ctrl._gas_workers
+        assert ctrl._gas_missing_steps.get(3, 0) == 1
+        assert not mineral_drone.gather.called or (
+            mineral_drone.gather.call_args[0][0] is not extractor
+        )
+
+    asyncio.run(_run())
+
+
+def test_sticky_gas_slots_never_grow_past_three_when_undercounted():
+    """Regression: 3 sticky + 1 rogue on gas must not recruit a 5th from minerals."""
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 3
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+        bot.vespene_geyser = []
+
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        extractor = MagicMock()
+        extractor.tag = 55
+        extractor.position = Point2((3.0, 3.0))
+        extractor.assigned_harvesters = 4
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([extractor])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        reserved = [
+            _make_worker(
+                i + 1,
+                Point2((3.0 + 0.1 * i, 3.0)),
+                is_idle=False,
+                is_gathering=True,
+                orders=[MagicMock()],
+                order_target=55,
+            )
+            for i in range(3)
+        ]
+        rogue = _make_worker(
+            4,
+            Point2((3.4, 3.0)),
+            is_idle=False,
+            is_gathering=True,
+            orders=[MagicMock()],
+            order_target=55,
+        )
+        mineral_drone = _make_worker(
+            5,
+            Point2((5.0, 0.0)),
+            is_idle=False,
+            is_gathering=True,
+            orders=[MagicMock()],
+            order_target=10,
+        )
+        bot.workers = reserved + [rogue, mineral_drone]
+
+        ctrl = SpeedMiningController()
+        ctrl._gas_workers = {1, 2, 3}
+        await ctrl.step(bot, {1, 2, 3, 4, 5})
+
+        assert len(ctrl._gas_workers) == 3
+        assert 4 not in ctrl._gas_workers
+        assert 5 not in ctrl._gas_workers
+        # Rogue forced off gas; mineral drone never recruited.
+        assert rogue.gather.called and rogue.gather.call_args[0][0] is mineral
+        assert not mineral_drone.gather.called or (
+            mineral_drone.gather.call_args[0][0] is not extractor
+        )
+
+    asyncio.run(_run())
+
+
+def test_speed_mining_counts_queued_gather_as_on_gas():
+    """Move + queued gather must count toward the cap (else a 4th is sent)."""
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 3
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+        bot.vespene_geyser = []
+
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        extractor = MagicMock()
+        extractor.tag = 55
+        extractor.position = Point2((3.0, 3.0))
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([extractor])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        # 3 drones: current order is move (Point2), queued target is extractor.
+        workers = []
+        for i in range(3):
+            move_order = MagicMock()
+            move_order.target = Point2((3.0, 3.0))
+            gather_order = MagicMock()
+            gather_order.target = 55
+            w = _make_worker(
+                i + 1,
+                Point2((2.0 + 0.1 * i, 2.0)),
+                is_idle=False,
+                is_gathering=False,
+                orders=[move_order, gather_order],
+                order_target=None,  # current order is a Point2 move
+            )
+            workers.append(w)
+        # 4th already on minerals — must NOT be pulled to gas.
+        fourth = _make_worker(
+            4,
+            Point2((5.0, 0.0)),
+            is_idle=False,
+            is_gathering=True,
+            orders=[MagicMock()],
+            order_target=10,
+        )
+        workers.append(fourth)
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        await ctrl.step(bot, {1, 2, 3, 4})
+
+        assert len(ctrl._gas_workers) == 3
+        assert 4 not in ctrl._gas_workers
+        assert not fourth.gather.called or (
+            fourth.gather.called and fourth.gather.call_args[0][0] is not extractor
+        )
+
+    asyncio.run(_run())
+
+
+def test_speed_mining_counts_geyser_order_target_as_on_gas():
+    """SC2 often keeps the geyser tag as order_target — must still cap at 3."""
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 3
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        extractor = MagicMock()
+        extractor.tag = 55
+        extractor.position = Point2((3.0, 3.0))
+        extractor.distance_to = lambda p, _pos=extractor.position: (
+            (_pos.x - getattr(p, "position", p).x) ** 2
+            + (_pos.y - getattr(p, "position", p).y) ** 2
+        ) ** 0.5
+        geyser = MagicMock()
+        geyser.tag = 77
+        geyser.position = Point2((3.0, 3.0))
+        geyser.distance_to = extractor.distance_to
+        bot.vespene_geyser = [geyser]
+
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([extractor])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        workers = []
+        for i in range(4):
+            w = _make_worker(
+                i + 1,
+                Point2((3.0 + 0.1 * i, 3.0)),
+                is_idle=False,
+                is_gathering=True,
+                orders=[MagicMock()],
+                order_target=77,  # geyser tag, not extractor
+            )
+            workers.append(w)
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        await ctrl.step(bot, {1, 2, 3, 4})
+
+        assert len(ctrl._gas_workers) == 3
+        mineral_gathers = [
+            w
+            for w in workers
+            if w.gather.called and w.gather.call_args[0][0] is mineral
+        ]
+        assert len(mineral_gathers) == 1
 
     asyncio.run(_run())
 
@@ -536,6 +881,720 @@ def test_speed_mining_steals_non_reserved_drone_off_extractor():
         assert ctrl._gas_workers == {1, 2, 3}
         fourth.gather.assert_called_with(mineral)
         assert fourth.gather.call_args[0][0] is mineral
+
+    asyncio.run(_run())
+
+
+def test_sticky_gas_keeps_inside_drone_when_extractor_still_full():
+    """Regression: drone inside extractor (missing from workers) must not expire
+    while assigned_harvesters is still at quota — that was recruiting a 4th and
+    yanking the original back to minerals every cycle."""
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 3
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+        bot.vespene_geyser = []
+
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        extractor = MagicMock()
+        extractor.tag = 55
+        extractor.position = Point2((3.0, 3.0))
+        # SC2 still counts the inside drone.
+        extractor.assigned_harvesters = 3
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([extractor])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        a = _make_worker(
+            1, Point2((3.0, 3.0)), is_gathering=True, orders=[MagicMock()], order_target=55
+        )
+        b = _make_worker(
+            2, Point2((3.1, 3.0)), is_gathering=True, orders=[MagicMock()], order_target=55
+        )
+        mineral_drone = _make_worker(
+            4, Point2((5.0, 0.0)), is_gathering=True, orders=[MagicMock()], order_target=10
+        )
+        bot.workers = [a, b, mineral_drone]
+
+        ctrl = SpeedMiningController()
+        ctrl._gas_workers = {1, 2, 3}
+        # Past the old grace window — previously this dropped tag 3 and recruited 4.
+        for _ in range(SpeedMiningController._GAS_MISSING_GRACE_STEPS + 2):
+            await ctrl.step(bot, {1, 2, 4})
+
+        assert ctrl._gas_workers == {1, 2, 3}
+        assert 4 not in ctrl._gas_workers
+        assert ctrl._gas_missing_steps.get(3, 0) >= SpeedMiningController._GAS_MISSING_GRACE_STEPS
+        assert not mineral_drone.gather.called or (
+            mineral_drone.gather.call_args[0][0] is not extractor
+        )
+
+    asyncio.run(_run())
+
+
+def test_sticky_gas_expires_missing_only_when_extractor_has_vacancy():
+    """Dead / truly gone drone: assigned drops → sticky tag may expire → recruit."""
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 3
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+        bot.vespene_geyser = []
+
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        extractor = MagicMock()
+        extractor.tag = 55
+        extractor.position = Point2((3.0, 3.0))
+        extractor.assigned_harvesters = 2
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([extractor])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        a = _make_worker(
+            1, Point2((3.0, 3.0)), is_gathering=True, orders=[MagicMock()], order_target=55
+        )
+        b = _make_worker(
+            2, Point2((3.1, 3.0)), is_gathering=True, orders=[MagicMock()], order_target=55
+        )
+        mineral_drone = _make_worker(
+            4, Point2((5.0, 0.0)), is_gathering=True, orders=[MagicMock()], order_target=10
+        )
+        bot.workers = [a, b, mineral_drone]
+
+        ctrl = SpeedMiningController()
+        ctrl._gas_workers = {1, 2, 3}
+        for _ in range(SpeedMiningController._GAS_MISSING_GRACE_STEPS):
+            await ctrl.step(bot, {1, 2, 4})
+
+        assert 3 not in ctrl._gas_workers
+        assert 4 in ctrl._gas_workers
+        assert len(ctrl._gas_workers) == 3
+
+    asyncio.run(_run())
+
+
+def _make_townhall(tag: int, pos: Point2):
+    th = MagicMock()
+    th.tag = tag
+    th.position = pos
+    th.distance_to = lambda p, _pos=pos: (
+        (_pos.x - (getattr(p, "position", p).x)) ** 2
+        + (_pos.y - (getattr(p, "position", p).y)) ** 2
+    ) ** 0.5
+    return th
+
+
+def test_speed_mining_spreads_drones_across_bases_cap_16():
+    """Main saturated at 16 → surplus mineral drones go to the natural."""
+
+    async def _run():
+        main = Point2((0.0, 0.0))
+        natural = Point2((40.0, 0.0))
+        th_main = _make_townhall(100, main)
+        th_nat = _make_townhall(101, natural)
+
+        bot = MagicMock()
+        bot._mine_anchor_pos = main
+        bot.townhalls = [th_main, th_nat]
+        bot.structures = MagicMock(return_value=MagicMock(ready=MagicMock(exists=False)))
+        bot.vespene_geyser = []
+        bot.do = MagicMock()
+
+        # 8 patches at main, 8 at natural — room for 16 each.
+        main_mins = [_make_mineral(10 + i, Point2((5.0 + 0.5 * i, 0.0))) for i in range(8)]
+        nat_mins = [_make_mineral(30 + i, Point2((45.0 + 0.5 * i, 0.0))) for i in range(8)]
+        bot.mineral_field = main_mins + nat_mins
+
+        workers = [
+            _make_worker(i, Point2((1.0 + 0.05 * i, 0.0)), is_idle=True)
+            for i in range(1, 25)
+        ]
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        await ctrl.step(bot, {int(w.tag) for w in workers})
+
+        main_tags = {int(m.tag) for m in main_mins}
+        nat_tags = {int(m.tag) for m in nat_mins}
+        on_main = sum(1 for mtag in ctrl._worker_to_patch.values() if mtag in main_tags)
+        on_nat = sum(1 for mtag in ctrl._worker_to_patch.values() if mtag in nat_tags)
+        assert on_main == 16
+        assert on_nat == 8
+        assert on_main + on_nat == 24
+
+    asyncio.run(_run())
+
+
+def test_speed_mining_leaves_depleted_main_for_natural():
+    """Empty main patches are dropped; drones reassign to a live natural line."""
+
+    async def _run():
+        main = Point2((0.0, 0.0))
+        natural = Point2((40.0, 0.0))
+        th_main = _make_townhall(100, main)
+        th_nat = _make_townhall(101, natural)
+
+        bot = MagicMock()
+        bot._mine_anchor_pos = main
+        bot.townhalls = [th_main, th_nat]
+        bot.structures = MagicMock(return_value=MagicMock(ready=MagicMock(exists=False)))
+        bot.vespene_geyser = []
+        bot.do = MagicMock()
+
+        dead = _make_mineral(10, Point2((5.0, 0.0)))
+        dead.mineral_contents = 0
+        live = _make_mineral(30, Point2((45.0, 0.0)))
+        live.mineral_contents = 1500
+        bot.mineral_field = [dead, live]
+
+        workers = [
+            _make_worker(1, Point2((2.0, 0.0)), is_idle=True),
+            _make_worker(2, Point2((2.5, 0.0)), is_idle=True),
+        ]
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        # Pretend they were sticky on the depleted main patch.
+        ctrl._worker_to_patch = {1: 10, 2: 10}
+        ctrl._patch_to_workers = {10: {1, 2}}
+        await ctrl.step(bot, {1, 2})
+
+        assert ctrl._worker_to_patch[1] == 30
+        assert ctrl._worker_to_patch[2] == 30
+        assert 10 not in ctrl._patch_to_workers
+
+    asyncio.run(_run())
+
+
+def test_speed_mining_reissues_gather_when_sticky_moves_off_main():
+    """Surplus drones with a 2-order main queue must be yanked to the natural."""
+
+    async def _run():
+        main = Point2((0.0, 0.0))
+        natural = Point2((40.0, 0.0))
+        th_main = _make_townhall(100, main)
+        th_nat = _make_townhall(101, natural)
+
+        bot = MagicMock()
+        bot._mine_anchor_pos = main
+        bot.townhalls = [th_main, th_nat]
+        bot.structures = MagicMock(return_value=MagicMock(ready=MagicMock(exists=False)))
+        bot.vespene_geyser = []
+        bot.do = MagicMock()
+
+        main_mins = [_make_mineral(10 + i, Point2((5.0 + 0.5 * i, 0.0))) for i in range(8)]
+        nat_mins = [_make_mineral(30 + i, Point2((45.0 + 0.5 * i, 0.0))) for i in range(8)]
+        bot.mineral_field = main_mins + nat_mins
+
+        workers = []
+        for i in range(1, 21):
+            # Simulate speed-mining queue stuck on a main patch.
+            main_patch = main_mins[(i - 1) % 8]
+            order = MagicMock()
+            order.target = main_patch.tag
+            w = _make_worker(
+                i,
+                Point2((2.0 + 0.05 * i, 0.0)),
+                is_idle=False,
+                is_gathering=True,
+                orders=[order, order],
+                order_target=main_patch.tag,
+            )
+            workers.append(w)
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        # All 20 sticky on main (over the 16 cap) before the natural existed.
+        for i, w in enumerate(workers):
+            mtag = int(main_mins[i % 8].tag)
+            ctrl._worker_to_patch[int(w.tag)] = mtag
+            ctrl._patch_to_workers.setdefault(mtag, set()).add(int(w.tag))
+
+        await ctrl.step(bot, {int(w.tag) for w in workers})
+
+        main_tags = {int(m.tag) for m in main_mins}
+        nat_tags = {int(m.tag) for m in nat_mins}
+        on_main = sum(1 for mtag in ctrl._worker_to_patch.values() if mtag in main_tags)
+        on_nat = sum(1 for mtag in ctrl._worker_to_patch.values() if mtag in nat_tags)
+        assert on_main == 16
+        assert on_nat == 4
+
+        # At least one surplus drone must receive a new gather/move (not keep
+        # the old 2-order main queue silently).
+        redirected = 0
+        for w in workers:
+            mtag = ctrl._worker_to_patch.get(int(w.tag))
+            if mtag in nat_tags and bot.do.called:
+                redirected += 1
+        assert redirected >= 1
+        # Specific: a worker remapped to natural must have been ordered.
+        nat_workers = [
+            w for w in workers if ctrl._worker_to_patch.get(int(w.tag)) in nat_tags
+        ]
+        assert nat_workers
+        assert any(w.move.called or w.gather.called for w in nat_workers) or bot.do.called
+
+    asyncio.run(_run())
+
+
+def test_ready_extractors_includes_natural_base():
+    """Gas at the natural must be mined after expand (not spawn-only)."""
+    bot = MagicMock()
+    main = Point2((0.0, 0.0))
+    natural = Point2((40.0, 0.0))
+    th_main = MagicMock()
+    th_main.position = main
+    th_main.tag = 1
+    th_nat = MagicMock()
+    th_nat.position = natural
+    th_nat.tag = 2
+    bot.townhalls = [th_main, th_nat]
+    bot._spawn_hatchery_pos = main
+    bot._mine_anchor_pos = main
+
+    ext_main = MagicMock()
+    ext_main.position = Point2((5.0, 0.0))
+    ext_main.tag = 10
+    ext_nat = MagicMock()
+    ext_nat.position = Point2((45.0, 0.0))
+    ext_nat.tag = 11
+    structures = MagicMock()
+    structures.ready = [ext_main, ext_nat]
+    structures.exists = True
+    bot.structures = MagicMock(return_value=structures)
+
+    got = SpeedMiningController._ready_extractors(bot)
+    assert ext_main in got
+    assert ext_nat in got
+
+
+def test_speed_mining_clears_ghost_sticky_when_nobody_on_gas():
+    """Sticky tags for dead/missing drones must not block recruit forever."""
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 3
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+        bot.vespene_geyser = []
+
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        extractor = MagicMock()
+        extractor.tag = 55
+        extractor.position = Point2((3.0, 3.0))
+        extractor.assigned_harvesters = 3  # stale
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([extractor])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        # Live workers are all on minerals; sticky points at dead tags 101-103.
+        workers = [
+            _make_worker(
+                i + 1,
+                Point2((1.0 + 0.1 * i, 0.0)),
+                is_idle=False,
+                is_gathering=True,
+                is_carrying_minerals=False,
+                orders=[MagicMock()],
+                order_target=10,
+            )
+            for i in range(4)
+        ]
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        ctrl._gas_workers = {101, 102, 103}
+        for t in (101, 102, 103):
+            ctrl._gas_missing_steps[t] = SpeedMiningController._GAS_MISSING_GRACE_STEPS
+
+        await ctrl.step(bot, {1, 2, 3, 4})
+
+        assert 101 not in ctrl._gas_workers
+        assert len(ctrl._gas_workers) == 3
+        assert ctrl._gas_workers.issubset({1, 2, 3, 4})
+
+    asyncio.run(_run())
+
+
+def test_speed_mining_recruits_when_assigned_stale_and_sticky_empty():
+    """
+    After quota-0 / flee, SC2 can keep assigned_harvesters>0 while nobody is
+    on gas. Recruit must restart (iter3: flat 22g/76g banks for minutes).
+    """
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 3
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+        bot.vespene_geyser = []
+
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        extractor = MagicMock()
+        extractor.tag = 55
+        extractor.position = Point2((3.0, 3.0))
+        # Stale: reports 3 assigned, but no worker is actually on gas.
+        extractor.assigned_harvesters = 3
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([extractor])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        workers = []
+        for i in range(4):
+            w = _make_worker(
+                i + 1,
+                Point2((1.0 + 0.1 * i, 0.0)),
+                is_idle=False,
+                is_gathering=True,
+                is_carrying_minerals=True,
+                orders=[MagicMock()],
+                order_target=10,
+            )
+            workers.append(w)
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        for w in workers:
+            ctrl._worker_to_patch[int(w.tag)] = 10
+            ctrl._patch_to_workers.setdefault(10, set()).add(int(w.tag))
+
+        await ctrl.step(bot, {1, 2, 3, 4})
+
+        assert len(ctrl._gas_workers) == 3
+        gas_gathers = [
+            w
+            for w in workers
+            if w.gather.called and w.gather.call_args[0][0] is extractor
+        ]
+        assert len(gas_gathers) == 3
+
+    asyncio.run(_run())
+
+
+def test_executor_owns_gas_does_not_steal_forced_gather():
+    """Under-quota non-sticky gas drones stay (force-gas sticky sync).
+
+    Iter3–14: SpeedMining redirected every force-gas gather onto minerals →
+    flat ~22g. Only steal non-sticky when assigned already exceeds quota (4th).
+    """
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 3
+        bot._executor_owns_gas = True
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+        bot.vespene_geyser = []
+        bot.enemy_units = []
+        bot.enemy_structures = []
+
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        extractor = MagicMock()
+        extractor.tag = 55
+        extractor.position = Point2((3.0, 3.0))
+        extractor.assigned_harvesters = 2  # under quota — do not steal
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([extractor])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        # Forced onto gas last frame but not yet in sticky.
+        gas_drone = _make_worker(
+            1,
+            Point2((2.5, 2.5)),
+            is_idle=False,
+            is_gathering=True,
+            orders=[MagicMock()],
+            order_target=55,
+        )
+        mineral_drone = _make_worker(
+            2,
+            Point2((4.0, 0.0)),
+            is_idle=False,
+            is_gathering=True,
+            orders=[MagicMock()],
+            order_target=10,
+        )
+        bot.workers = [gas_drone, mineral_drone]
+
+        ctrl = SpeedMiningController()
+        ctrl._worker_to_patch[2] = 10
+        ctrl._patch_to_workers.setdefault(10, set()).add(2)
+
+        await ctrl.step(bot, {1, 2})
+
+        # Must NOT redirect the under-quota forced gas drone onto minerals.
+        assert gas_drone.gather.call_count == 0
+        mineral_gathers = [
+            c
+            for c in bot.do.call_args_list
+            if c.args and c.args[0] == gas_drone.gather.return_value
+        ]
+        assert mineral_gathers == []
+
+    asyncio.run(_run())
+
+
+def test_executor_owns_gas_steals_nonsicky_fourth_when_over_quota():
+    """G3: non-sticky 4th on gas must be yanked when assigned > quota."""
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 3
+        bot._executor_owns_gas = True
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+        bot.vespene_geyser = []
+        bot.enemy_units = []
+        bot.enemy_structures = []
+
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        extractor = MagicMock()
+        extractor.tag = 55
+        extractor.position = Point2((3.0, 3.0))
+        extractor.assigned_harvesters = 4
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([extractor])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        sticky = [
+            _make_worker(
+                i,
+                Point2((3.0, 3.0)),
+                is_idle=False,
+                is_gathering=True,
+                orders=[MagicMock()],
+                order_target=55,
+            )
+            for i in (1, 2, 3)
+        ]
+        fourth = _make_worker(
+            4,
+            Point2((2.8, 2.8)),
+            is_idle=False,
+            is_gathering=True,
+            orders=[MagicMock()],
+            order_target=55,
+        )
+        bot.workers = sticky + [fourth]
+
+        ctrl = SpeedMiningController()
+        ctrl._gas_workers = {1, 2, 3}
+        await ctrl.step(bot, {1, 2, 3, 4})
+
+        # Fourth (non-sticky) redirected to minerals; sticky left alone.
+        assert fourth.gather.called
+        assert fourth.gather.call_args[0][0] is mineral
+        for w in sticky:
+            assert not (
+                w.gather.called and w.gather.call_args[0][0] is mineral
+            )
+
+    asyncio.run(_run())
+
+
+def test_executor_owns_gas_skips_inter_extractor_rebalance():
+    """Sticky gas drones must not be gather()'d onto the other geyser."""
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 6
+        bot._executor_owns_gas = True
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+        bot.vespene_geyser = []
+        bot.enemy_units = []
+        bot.enemy_structures = []
+
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        e1 = MagicMock()
+        e1.tag = 55
+        e1.position = Point2((3.0, 3.0))
+        e1.assigned_harvesters = 4  # stale overfull
+        e2 = MagicMock()
+        e2.tag = 56
+        e2.position = Point2((6.0, 3.0))
+        e2.assigned_harvesters = 0
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([e1, e2])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        # Four sticky drones already targeting e1 — must NOT be moved to e2.
+        drones = []
+        for i in range(1, 5):
+            w = _make_worker(
+                i,
+                Point2((3.0, 3.0)),
+                is_idle=False,
+                is_gathering=True,
+                orders=[MagicMock()],
+                order_target=55,
+            )
+            drones.append(w)
+        bot.workers = drones
+
+        ctrl = SpeedMiningController()
+        ctrl._gas_workers = {1, 2, 3, 4}
+        await ctrl.step(bot, {1, 2, 3, 4})
+
+        for w in drones:
+            w.gather.assert_not_called()
+        bot.do.assert_not_called()
+
+    asyncio.run(_run())
+
+
+def test_executor_owns_gas_skips_evacuate_for_on_gas_drones():
+    """On-gas drones must not flee when executor owns saturation."""
+
+    async def _run():
+        bot = MagicMock()
+        hatch = Point2((0.0, 0.0))
+        bot._mine_anchor_pos = hatch
+        bot._gas_worker_quota = 3
+        bot._executor_owns_gas = True
+        bot.townhalls = MagicMock()
+        bot.townhalls.exists = True
+        th = MagicMock()
+        th.tag = 99
+        th.position = hatch
+        bot.townhalls.first = th
+        bot.townhalls.closest_to = MagicMock(return_value=th)
+        bot.do = MagicMock()
+        bot.vespene_geyser = []
+
+        mineral = _make_mineral(10, Point2((5.0, 0.0)))
+        bot.mineral_field = [mineral]
+
+        extractor = MagicMock()
+        extractor.tag = 55
+        extractor.position = Point2((1.0, 1.0))
+        extractor.assigned_harvesters = 1
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([extractor])
+        structures = MagicMock()
+        structures.ready = ready
+        bot.structures = MagicMock(return_value=structures)
+
+        enemy = MagicMock()
+        enemy.position = Point2((1.5, 1.5))  # on top of gas drone
+        enemy.can_attack_ground = True
+        enemy.type_id = MagicMock(name="MARINE")
+        bot.enemy_units = [enemy]
+        bot.enemy_structures = []
+
+        gas_drone = _make_worker(
+            1,
+            Point2((1.0, 1.0)),
+            is_idle=False,
+            is_gathering=True,
+            orders=[MagicMock()],
+            order_target=55,
+        )
+        gas_drone.move = MagicMock(return_value="flee-1")
+        bot.workers = [gas_drone]
+
+        ctrl = SpeedMiningController()
+        ctrl._gas_workers = {1}
+
+        await ctrl.step(bot, {1})
+
+        assert 1 in ctrl._gas_workers
+        gas_drone.move.assert_not_called()
 
     asyncio.run(_run())
 

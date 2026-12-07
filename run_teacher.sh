@@ -3,10 +3,18 @@
 #
 # Usage:
 #   ./run_teacher.sh
+#   ./run_teacher.sh --fast
+#   ./run_teacher.sh --fast --difficulty Hard --enemy-race Protoss
+#   ./run_teacher.sh --enemy-race Protoss --difficulty Hard --ai-build Timing
+#   ./run_teacher.sh --ai-build Rush
+#   ./run_teacher.sh --no-realtime --save-replay
 #   ./run_teacher.sh --max-steps 100
-#   ./run_teacher.sh --force-wall --realtime
+#   ./run_teacher.sh --force-wall
 #   ./run_teacher.sh --strategy roach_transition --enemy-race Terran
 #
+# --ai-build = Blizzard AI personality:
+#   RandomBuild | Rush | Timing | Power | Macro | Air
+# --fast = max speed + replay under replays/teacher/
 # If the SC2 window closes but this script keeps running: press Ctrl+C.
 # python-sc2 may wait up to ~2 minutes for a websocket that never opens.
 

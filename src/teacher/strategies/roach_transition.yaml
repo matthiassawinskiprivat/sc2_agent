@@ -1,4 +1,9 @@
-# Fallback when ling rush is blocked (e.g. Terran wall). Gas + Roach Warren.
+# Mid-game after ling timing fails / hard defense.
+# Planner pipeline (milestones.py):
+#   ~12 drones → bank 300 → natural → 16 minerals/base → warren 150/0 (then gas for Roaches)
+#   → 20 roaches → lair + 2nd gas → glial / burrow / claws while training Roaches.
+# Combat: leftover lings keep tip/run-by (Roaches home — L18) until Glial +
+# Burrow + Tunneling Claws finish; then full-army attack (L19).
 name: roach_transition
 switch:
   when: {}
@@ -10,18 +15,14 @@ goals:
 
   - id: supply
     type: supply_buffer
-    min_left: 2
-
-  - id: drones
-    type: have
-    unit: DRONE
-    count: 18
+    min_left: 4
 
   - id: pool
     type: have
     unit: SPAWNINGPOOL
     count: 1
 
+  # Opening extractor exists from ling_rush; planner keeps gas=0 until warren.
   - id: extractor
     type: have
     unit: EXTRACTOR
@@ -29,14 +30,31 @@ goals:
     after:
       ready:
         SPAWNINGPOOL: 1
+    priority: 15
 
+  # Gas workers only after mineral saturate + warren phase (planner owns quota).
   - id: mine_gas
     type: mine_gas
     worker_count: 3
     after:
       ready:
         EXTRACTOR: 1
+        ROACHWARREN: 1
+    when:
+      townhall_gte: 2
+    priority: 40
 
+  # Natural: planner pauses drones at 12 and spends at 300 minerals.
+  - id: expand_natural
+    type: expand_map
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    when:
+      townhall_lt: 2
+    priority: 10
+
+  # Warren only after natural started (planner waits for 16 minerals/base).
   - id: warren
     type: have
     unit: ROACHWARREN
@@ -45,31 +63,107 @@ goals:
       ready:
         SPAWNINGPOOL: 1
         EXTRACTOR: 1
+    when:
+      townhall_gte: 2
+    priority: 12
 
-  - id: queen
+  # Mass Roaches before Lair / dual gas (BO contract).
+  - id: army
+    type: compose
+    units: [ROACH]
+    after:
+      ready:
+        ROACHWARREN: 1
+    priority: 14
+
+  # Second gas when minerals > 500 (general bank rule; planner + phase lock).
+  - id: extractor_second
     type: have
-    unit: QUEEN
+    unit: EXTRACTOR
+    count: 2
+    when:
+      minerals_gte: 501
+    priority: 12
+
+  - id: mine_gas_dual
+    type: mine_gas
+    worker_count: 6
+    after:
+      ready:
+        EXTRACTOR: 2
+    priority: 43
+
+  - id: lair
+    type: have
+    unit: LAIR
     count: 1
     after:
       ready:
         SPAWNINGPOOL: 1
+        EXTRACTOR: 1
+        ROACH: 20
+    when:
+      townhall_gte: 2
+    priority: 11
+
+  # Upgrades beat army (10–12 < 14); order Glial → Burrow → Claws.
+  # Roaches spend leftover minerals/gas when an upgrade is not affordable.
+  - id: roach_speed
+    type: research
+    upgrade: GLIALRECONSTITUTION
+    after:
+      ready:
+        LAIR: 1
+        ROACHWARREN: 1
+    priority: 10
+
+  - id: burrow
+    type: research
+    upgrade: BURROW
+    after:
+      ready:
+        LAIR: 1
+    when:
+      upgrade_started: GLIALRECONSTITUTION
+    priority: 11
+
+  - id: tunneling_claws
+    type: research
+    upgrade: TUNNELINGCLAWS
+    after:
+      ready:
+        LAIR: 1
+        ROACHWARREN: 1
+    when:
+      upgrade_started: BURROW
+    priority: 12
+
+  - id: queens_per_base
+    type: have
+    unit: QUEEN
+    count: 1
+    count_from: HATCHERY
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    when:
+      minerals_gte: 150
+    priority: 18
 
   - id: inject
     type: inject
     after:
       ready:
         QUEEN: 1
+    priority: 19
 
-  - id: roaches
-    type: have
-    unit: ROACH
-    count: 8
-    after:
-      ready:
-        ROACHWARREN: 1
-
+  # Full army push only after the Roach upgrade suite (not at 20 Roaches).
   - id: attack
     type: attack_main
     when:
       ready:
-        ROACH: 8
+        ROACH: 20
+      upgrade:
+        GLIALRECONSTITUTION: 1
+        BURROW: 1
+        TUNNELINGCLAWS: 1

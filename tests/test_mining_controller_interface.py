@@ -60,14 +60,41 @@ def test_scripted_mining_prefers_local_minerals_near_hatch():
     bot.townhalls.first.position = Point2((0.0, 0.0))
 
     near = MagicMock()
+    near.tag = 1
     near.distance_to = lambda p: 5.0
     far = MagicMock()
+    far.tag = 2
     far.distance_to = lambda p: 40.0
     bot.mineral_field = [near, far]
     bot.all_units = []
 
     local = _local_minerals(bot, radius=15.0)
     assert local == [near]
+
+
+def test_local_minerals_includes_all_base_lines():
+    """Natural minerals must be visible once a second hatch exists."""
+    th_main = MagicMock()
+    th_main.tag = 100
+    th_main.position = Point2((0.0, 0.0))
+    th_nat = MagicMock()
+    th_nat.tag = 101
+    th_nat.position = Point2((40.0, 0.0))
+
+    bot = MagicMock()
+    bot.townhalls = [th_main, th_nat]
+
+    main_m = MagicMock()
+    main_m.tag = 1
+    main_m.distance_to = lambda p: 5.0 if abs(getattr(p, "x", 0) - 0.0) < 1 else 40.0
+    nat_m = MagicMock()
+    nat_m.tag = 2
+    nat_m.distance_to = lambda p: 5.0 if abs(getattr(p, "x", 0) - 40.0) < 1 else 40.0
+    bot.mineral_field = [main_m, nat_m]
+    bot.all_units = []
+
+    local = _local_minerals(bot, radius=15.0)
+    assert {int(m.tag) for m in local} == {1, 2}
 
 
 def test_scripted_mining_reissues_when_idle():

@@ -1,0 +1,243 @@
+# Roach timing (do-or-die) vs Protoss / Zerg:
+# 1) Natural expand, then Spawning Pool
+# 2) Queen per base once pool is ready; fill main to 16 drones
+# 3) Roach Warren
+# 4) 2 Extractors
+# 5) 6 gas drones (3+3)
+# 6) Drones to 16 mineral / base (38 total with gas) + Lair when gas banked
+# 7) Burrow
+# 8) Glial (roach speed) → Tunneling Claws
+# 9) Only Roaches; attack when Claws are done + 8 Roaches
+# No further bases. Leftover minerals → Evo Chamber + ground armor / missile
+# upgrades (Roach train always beats research when larva can spend).
+# Combat: with Tunneling Claws, damaged Roaches burrow and keep falling
+# back 5 behind the line, heal, unburrow, rejoin — and repeat until dead.
+name: roach_timing
+switch:
+  when: {}
+  cooldown_loops: 500
+
+goals:
+  - id: mine
+    type: mine_all
+
+  - id: supply
+    type: supply_buffer
+    min_left: 4
+
+  # 1) Natural first (HATCHERY have → expand placement).
+  - id: natural
+    type: have
+    unit: HATCHERY
+    count: 2
+    priority: 11
+
+  # Pool after the natural is started / done.
+  - id: pool
+    type: have
+    unit: SPAWNINGPOOL
+    count: 1
+    after:
+      total:
+        HATCHERY: 2
+    priority: 12
+
+  # 2) Queen at every hatch as soon as the pool is ready.
+  - id: queens_per_base
+    type: have
+    unit: QUEEN
+    count: 1
+    count_from: HATCHERY
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    when:
+      minerals_gte: 150
+    priority: 13
+
+  # Fill the main to 16 drones (before dual-base saturate).
+  - id: drones_main
+    type: have
+    unit: DRONE
+    count: 16
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    priority: 20
+
+  # Standing — never steals the macro slot from Hatch / tech.
+  - id: inject
+    type: inject
+    after:
+      ready:
+        QUEEN: 1
+    priority: 19
+
+  # 3) Roach Warren once pool is up.
+  - id: warren
+    type: have
+    unit: ROACHWARREN
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    priority: 14
+
+  # 4) Two extractors after warren is started.
+  - id: extractors
+    type: have
+    unit: EXTRACTOR
+    count: 2
+    after:
+      total:
+        ROACHWARREN: 1
+      ready:
+        HATCHERY: 2
+    when:
+      minerals_gte: 75
+    priority: 15
+
+  # 5) Six gas drones once both extractors are ready.
+  - id: mine_gas
+    type: mine_gas
+    worker_count: 6
+    after:
+      ready:
+        EXTRACTOR: 2
+    priority: 40
+
+  # 6) 16 mineral drones per base + 6 gas = 38 total.
+  - id: drones_dual
+    type: have
+    unit: DRONE
+    count: 38
+    after:
+      ready:
+        EXTRACTOR: 2
+        SPAWNINGPOOL: 1
+    priority: 21
+
+  # Lair as soon as 150/100 is banked (parallel with drone saturate).
+  - id: lair
+    type: have
+    unit: LAIR
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        HATCHERY: 2
+    when:
+      minerals_gte: 150
+      vespene_gte: 100
+    priority: 14
+
+  # 7) Burrow (Hatchery research).
+  - id: burrow
+    type: research
+    upgrade: BURROW
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        HATCHERY: 2
+    priority: 15
+
+  # 8) Glial, then Tunneling Claws (Warren + Lair; Claws need Burrow).
+  - id: glial
+    type: research
+    upgrade: GLIALRECONSTITUTION
+    after:
+      ready:
+        LAIR: 1
+        ROACHWARREN: 1
+    priority: 15
+
+  - id: tunneling_claws
+    type: research
+    upgrade: TUNNELINGCLAWS
+    after:
+      ready:
+        LAIR: 1
+        ROACHWARREN: 1
+    when:
+      # After Glial finishes (same building); Burrow must at least be started.
+      upgrade: GLIALRECONSTITUTION
+      upgrade_started: BURROW
+    priority: 15
+
+  # 9) Roaches only after Tunneling Claws is started. Always beats evo /
+  # upgrades while larva can spend (compose prio 14 < research 24).
+  - id: army
+    type: compose
+    units: [ROACH]
+    after:
+      ready:
+        ROACHWARREN: 1
+    when:
+      upgrade_started: TUNNELINGCLAWS
+    priority: 14
+
+  # Do-or-die: leave when Claws finished + 8 Roaches. No further expands.
+  - id: attack
+    type: attack_main
+    when:
+      upgrade: TUNNELINGCLAWS
+      ready:
+        ROACH: 8
+
+  # Leftover minerals only — never starve Roach larva.
+  - id: evo
+    type: have
+    unit: EVOLUTIONCHAMBER
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    when:
+      minerals_gte: 75
+      larva_lt: 1
+    priority: 22
+
+  - id: armor1
+    type: research
+    upgrade: ZERGGROUNDARMORSLEVEL1
+    after:
+      ready:
+        EVOLUTIONCHAMBER: 1
+    when:
+      larva_lt: 1
+    priority: 24
+
+  - id: missile1
+    type: research
+    upgrade: ZERGMISSILEWEAPONSLEVEL1
+    after:
+      ready:
+        EVOLUTIONCHAMBER: 1
+    when:
+      upgrade: ZERGGROUNDARMORSLEVEL1
+      larva_lt: 1
+    priority: 25
+
+  - id: armor2
+    type: research
+    upgrade: ZERGGROUNDARMORSLEVEL2
+    after:
+      ready:
+        EVOLUTIONCHAMBER: 1
+        LAIR: 1
+    when:
+      upgrade: ZERGMISSILEWEAPONSLEVEL1
+      larva_lt: 1
+    priority: 26
+
+  - id: missile2
+    type: research
+    upgrade: ZERGMISSILEWEAPONSLEVEL2
+    after:
+      ready:
+        EVOLUTIONCHAMBER: 1
+        LAIR: 1
+    when:
+      upgrade: ZERGGROUNDARMORSLEVEL2
+      larva_lt: 1
+    priority: 27

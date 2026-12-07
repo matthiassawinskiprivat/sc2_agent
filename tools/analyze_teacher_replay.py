@@ -1,0 +1,2139 @@
+#!/usr/bin/env python3
+"""
+Combat-focused analysis of TeacherBot loss replays (python-sc2 Observer).
+
+Samples army contact, builds engagement windows, reads **in-game chat**
+(Teacher combat intent / strategy switches), writes JSON + Markdown reports.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import re
+import sys
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# Engagement heuristics
+SAMPLE_EVERY_LOOPS = 16  # ~1s at faster
+CURVE_EVERY_LOOPS = 112  # ~5s
+MIN_OWN_ARMY = 6
+CONTACT_RADIUS = 15.0
+ENGAGE_END_GRACE_S = 4.0
+STRUCTURE_PROXIMITY = 8.0
+UNDERDOG_FRAC = 0.40
+SIEGE_WHILE_ARMY_FRAC = 0.30
+IDLE_WITH_ARMY_S = 30.0
+IDLE_MIN_ARMY = 12
+# Soft mineral saturation used by SpeedMiningController (gas separate).
+MAX_MINERAL_WORKERS_PER_BASE = 16
+# Flag when average idle workers stay this high for this long.
+IDLE_WORKERS_S = 45.0
+IDLE_WORKERS_MIN = 6
+# Wandering / non-mining workers (move orders still look "busy").
+UNPRODUCTIVE_WORKERS_S = 30.0
+UNPRODUCTIVE_WORKERS_MIN = 4
+SURPLUS_WORKERS_MARGIN = 4  # above 16*bases + gas allowance
+# Bank skew: floating one resource while the other is near empty.
+BANK_SKEW_S = 45.0
+BANK_HIGH = 400
+BANK_LOW = 75
+# Mid-game tech expected once gas is flowing / army is large.
+TECH_CHECK_T = 240.0  # 4:00
+NO_ATTACK_ARMY = 12
+NO_ATTACK_S = 90.0
+SCOUT_HOME_RADIUS = 35.0
+NO_SCOUT_S = 120.0
+# Post-switch expand-first BO (roach_contain / roach_transition).
+_EXPAND_FIRST_SWITCHES = frozenset({"roach_contain", "roach_transition"})
+# Keep in sync with milestones.ROACH_TRANSITION_PRE_EXPAND_DRONES.
+_PRE_EXPAND_DRONE_CAP = 12
+_POST_SWITCH_ONE_BASE_S = 25.0  # still 1-base this long after switch
+_POST_SWITCH_DRONES_GAINED = 2  # drones trained on 1-base after switch
+_POST_SWITCH_GAS_BEFORE_EXPAND_S = 15.0
+# G14 / dual-gas / Claws / home-guard (see GAS_SCENARIOS + COMBAT_SCENARIOS).
+_G14_MINERAL_BANK = 500
+_G14_GAS_BLEED_S = 30.0
+_DUAL_GAS_STALL_S = 45.0
+_HOME_RAID_RADIUS = 14.0  # match StubCombatController home-guard contact
+_HOME_GUARD_SOFT_LOCK_S = 8.0
+_HOME_GUARD_MOVE_ONLY_MIN = 2
+_CLAWS_UNUSED_HP_LOST = 200.0
+_CLAWS_UNUSED_MIN_ROACHES = 8
+_TIP12_ROACH_WAVE = 20
+
+DEFAULT_REPLAY_DIR = ROOT / "replays" / "teacher_matrix"
+DEFAULT_OUT_DIR = ROOT / "artifacts" / "teacher_matrix" / "combat"
+
+_TECH_STRUCTURES = frozenset(
+    {
+        "BANELINGNEST",
+        "ROACHWARREN",
+        "SPAWNINGPOOL",
+        "LAIR",
+        "HIVE",
+        "EVOLUTIONCHAMBER",
+        "HYDRALISKDEN",
+        "SPIRE",
+        "EXTRACTOR",
+        "HATCHERY",
+    }
+)
+
+
+@dataclass
+class Sample:
+    t: float
+    loop: int
+    own_army_n: int
+    enemy_combat_n: int
+    own_workers: int
+    own_bases: int
+    idle_workers: int
+    own_comp: Dict[str, int]
+    enemy_comp: Dict[str, int]
+    own_hp: float
+    enemy_hp: float
+    contact: bool
+    local_own: int
+    local_enemy: int
+    near_structure_own: int
+    own_cx: Optional[float]
+    own_cy: Optional[float]
+    enemy_cx: Optional[float]
+    enemy_cy: Optional[float]
+    dist_to_enemy_main: Optional[float]
+    minerals: int = 0
+    vespene: int = 0
+    structures: Dict[str, int] = field(default_factory=dict)
+    overlord_n: int = 0
+    overlord_min_dist_enemy: Optional[float] = None
+    # Economy saturation / thrash (gas mining effectiveness).
+    extractors: int = 0
+    workers_on_gas: int = 0
+    workers_on_minerals: int = 0
+    unproductive_workers: int = 0  # idle + wandering (move, not mining)
+    gas_target_switches: int = 0  # vs previous sample
+    # Completed upgrade names (UpgradeId.name upper), e.g. TUNNELINGCLAWS.
+    upgrades: Tuple[str, ...] = ()
+    burrowed_roaches: int = 0
+    # Enemy combatants near own townhall / ramp (L18 home raid).
+    home_raid_enemies: int = 0
+    # Surface Roaches with move-only orders during a home raid (soft-lock).
+    home_raid_roaches_move_only: int = 0
+
+
+@dataclass
+class Engagement:
+    start_t: float
+    end_t: float
+    start_loop: int
+    end_loop: int
+    own_n_start: int
+    own_n_peak: int
+    own_n_end: int
+    enemy_n_start: int
+    enemy_n_peak: int
+    own_comp_start: Dict[str, int]
+    enemy_comp_start: Dict[str, int]
+    own_comp_peak: Dict[str, int]
+    enemy_comp_peak: Dict[str, int]
+    own_hp_lost: float
+    enemy_hp_lost: float
+    underdog_frac: float
+    siege_while_army_frac: float
+    samples: int
+    flags: List[str] = field(default_factory=list)
+
+
+@dataclass
+class ChatEvent:
+    """One in-game chat line observed during replay playback."""
+
+    t: float
+    loop: int
+    player_id: int
+    message: str
+
+
+# Teacher combat chat: "ling_rush ATTACK at (130,26) full pack dive — diving …"
+_TEACHER_CHAT_RE = re.compile(
+    r"^(?P<strategy>\S+)\s+"
+    r"(?P<command>ATTACK|DEFEND)\s+"
+    r"at\s+\((?P<x>-?\d+),(?P<y>-?\d+)\)"
+    r"(?P<bits>.*?)"
+    r"(?:—|-)\s*(?P<reason>.+)\s*$",
+    re.UNICODE,
+)
+_TEACHER_SWITCH_RE = re.compile(
+    r"^(?:strategy\s+)?switch(?:ed)?\s*(?:→|->|to)\s*(?P<to>\S+)",
+    re.IGNORECASE,
+)
+# One-shot latches from TeacherBot._intent_chat (not combat standing lines).
+_TEACHER_INTENT_EVENT_RE = re.compile(
+    r"^(?P<kind>"
+    r"hard defense\s*→\s*tech switch|"
+    r"army crushed\s*→\s*tech switch|"
+    r"enemy Roach Warren spotted|"
+    r"timing wave sent|"
+    r"enemy main cleared|"
+    r"enemy wall detected"
+    r")(?P<details>.*)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_tip_size(bits: str) -> Optional[int]:
+    tm = re.search(r"\btip\s+(\d+)\b", bits or "")
+    return int(tm.group(1)) if tm else None
+
+
+# Keep in sync with ``src.teacher.bot._COMBAT_REASON_LABELS`` (avoid importing
+# python-sc2 / BotAI just to reverse-map chat labels in unit tests).
+_COMBAT_REASON_LABEL_TO_KEY = {
+    "diving main for workers": "ling_worker_pressure",
+    "flooding natural (enemy expanded)": "ling_flood_expanded",
+    "flooding main after FE cleared": "ling_flood_continue_main",
+    "run-by (2 scout + off-path pack)": "ling_runby_split",
+    "defending home": "home_under_attack",
+    "mopping up": "enemy_main_cleared",
+    "harassing expo": "unprotected_expo",
+    "pushing main": "superior_push_main",
+    "timing push main": "timing_push_main",
+    "holding (not superior)": "attack_gated_not_superior",
+    "holding main ramp": "defend_gate_hold_ramp",
+    "no combat gate": "no_combat_gate",
+}
+
+
+def _reason_label_to_key(label: str) -> Optional[str]:
+    text = (label or "").strip()
+    if not text:
+        return None
+    mapped = _COMBAT_REASON_LABEL_TO_KEY.get(text)
+    if mapped:
+        return mapped
+    # Fallback: snake-ish from free text.
+    key = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+    return key or None
+
+
+def parse_teacher_combat_chat(message: str) -> Optional[Dict[str, Any]]:
+    """
+    Parse Teacher combat-status chat into structured fields, or None.
+
+    Kept in sync with ``format_combat_status_chat`` in ``src/teacher/bot.py``.
+    """
+    msg = (message or "").strip()
+    if not msg:
+        return None
+    m = _TEACHER_CHAT_RE.match(msg)
+    if not m:
+        return None
+    bits = m.group("bits") or ""
+    reason = (m.group("reason") or "").strip()
+    return {
+        "kind": "combat_status",
+        "strategy": m.group("strategy"),
+        "command": m.group("command"),
+        "x": int(m.group("x")),
+        "y": int(m.group("y")),
+        "full_pack_dive": "full pack dive" in bits,
+        "tip": _parse_tip_size(bits),
+        "rest_forward": "rest forward" in bits,
+        "reason": reason,
+        "reason_key": _reason_label_to_key(reason),
+    }
+
+
+def parse_teacher_switch_chat(message: str) -> Optional[Dict[str, Any]]:
+    """Parse optional strategy-switch chat lines."""
+    msg = (message or "").strip()
+    m = _TEACHER_SWITCH_RE.match(msg)
+    if not m:
+        return None
+    return {"kind": "strategy_switch", "to": m.group("to").strip()}
+
+
+def parse_teacher_intent_event_chat(message: str) -> Optional[Dict[str, Any]]:
+    """Parse one-shot Teacher intent latches (hard defense, crush, wall, …)."""
+    msg = (message or "").strip()
+    m = _TEACHER_INTENT_EVENT_RE.match(msg)
+    if not m:
+        return None
+    raw_kind = re.sub(r"\s+", " ", m.group("kind").strip().lower())
+    kind_map = {
+        "hard defense → tech switch": "hard_defense",
+        "army crushed → tech switch": "army_crushed",
+        "enemy roach warren spotted": "enemy_roach_warren",
+        "timing wave sent": "timing_wave_sent",
+        "enemy main cleared": "enemy_main_cleared",
+        "enemy wall detected": "enemy_wall",
+    }
+    kind = kind_map.get(raw_kind, _reason_label_to_key(raw_kind) or "intent_event")
+    details = (m.group("details") or "").strip()
+    race = None
+    rm = re.search(r"race=([A-Za-z]+)", details)
+    if rm:
+        race = rm.group(1)
+    peak = None
+    pm = re.search(r"peak_ready=(\d+)", details)
+    if pm:
+        peak = int(pm.group(1))
+    return {
+        "kind": "intent_event",
+        "event": kind,
+        "reason_key": kind,
+        "race": race,
+        "peak_ready": peak,
+        "details": details,
+    }
+
+
+def parse_teacher_chat(message: str) -> Optional[Dict[str, Any]]:
+    """Best-effort parse of any Teacher analysis-oriented chat line."""
+    return (
+        parse_teacher_combat_chat(message)
+        or parse_teacher_switch_chat(message)
+        or parse_teacher_intent_event_chat(message)
+    )
+
+
+def collect_state_chat(
+    state: Any, *, t: float, loop: int, teacher_player_id: int = 1
+) -> List[ChatEvent]:
+    """Read ``state.chat`` into ``ChatEvent`` rows (dedupe left to caller)."""
+    out: List[ChatEvent] = []
+    try:
+        raw = list(getattr(state, "chat", None) or [])
+    except Exception:
+        return out
+    for item in raw:
+        try:
+            pid = int(getattr(item, "player_id", 0) or 0)
+            message = str(getattr(item, "message", "") or "")
+        except (TypeError, ValueError):
+            continue
+        if not message:
+            continue
+        # Prefer Teacher lines; still keep others for context.
+        out.append(
+            ChatEvent(t=float(t), loop=int(loop), player_id=pid, message=message)
+        )
+    _ = teacher_player_id  # reserved for filtering if needed later
+    return out
+
+
+def _fmt_chat_time(t: float) -> str:
+    m = int(float(t) // 60)
+    s = int(float(t) % 60)
+    return f"{m:02d}:{s:02d}"
+
+
+def summarize_chat(
+    events: Sequence[ChatEvent], *, teacher_player_id: int = 1
+) -> Dict[str, Any]:
+    """
+    Build a chat timeline + transition summary for the combat report.
+
+    Teacher combat lines are the primary signal; other players' chat is listed
+    raw for context.
+    """
+    timeline: List[Dict[str, Any]] = []
+    teacher_parsed: List[Dict[str, Any]] = []
+    other: List[Dict[str, Any]] = []
+    seen: Set[Tuple[int, int, str]] = set()
+    for e in events:
+        key = (int(e.loop), int(e.player_id), e.message)
+        if key in seen:
+            continue
+        seen.add(key)
+        row = {
+            "t": round(float(e.t), 1),
+            "t_fmt": _fmt_chat_time(float(e.t)),
+            "loop": int(e.loop),
+            "player_id": int(e.player_id),
+            "message": e.message,
+        }
+        parsed = parse_teacher_chat(e.message) if int(e.player_id) == int(
+            teacher_player_id
+        ) else None
+        if parsed is not None:
+            row.update(parsed)
+            teacher_parsed.append(row)
+        elif int(e.player_id) == int(teacher_player_id):
+            row["kind"] = "teacher_other"
+            other.append(row)
+        else:
+            row["kind"] = "other_player"
+            other.append(row)
+        timeline.append(row)
+
+    transitions: List[Dict[str, Any]] = []
+    prev_key: Optional[str] = None
+    for row in teacher_parsed:
+        key = str(row.get("reason_key") or row.get("reason") or row.get("kind") or "")
+        if prev_key is not None and key != prev_key:
+            transitions.append(
+                {
+                    "t": row["t"],
+                    "t_fmt": row["t_fmt"],
+                    "from": prev_key,
+                    "to": key,
+                    "command": row.get("command"),
+                    "message": row.get("message"),
+                }
+            )
+        prev_key = key
+
+    reason_counts = Counter(
+        str(r.get("reason_key") or r.get("reason") or "?") for r in teacher_parsed
+        if r.get("kind") == "combat_status"
+    )
+    return {
+        "event_count": len(timeline),
+        "teacher_combat_count": sum(
+            1 for r in teacher_parsed if r.get("kind") == "combat_status"
+        ),
+        "teacher_switch_count": sum(
+            1 for r in teacher_parsed if r.get("kind") == "strategy_switch"
+        ),
+        "reason_counts": dict(reason_counts),
+        "transitions": transitions,
+        "timeline": timeline,
+        "teacher_intent": teacher_parsed,
+        "other_chat": other,
+    }
+
+
+def _sample_near_t(samples: Sequence[Sample], t: float) -> Optional[Sample]:
+    if not samples:
+        return None
+    return min(samples, key=lambda s: abs(float(s.t) - float(t)))
+
+
+def diagnose_chat(
+    chat_summary: Dict[str, Any],
+    samples: Sequence[Sample],
+    engagements: Sequence[Engagement],
+) -> List[str]:
+    """Flags derived from Teacher combat chat vs army activity."""
+    flags: List[str] = []
+    intent = list(chat_summary.get("teacher_intent") or [])
+    combat_rows = [r for r in intent if r.get("kind") == "combat_status"]
+    if engagements and not combat_rows:
+        flags.append("chat_missing_during_fights")
+    # Redive after run-by on a 1-base peel often means ramp poke / lost pack.
+    saw_runby = False
+    for row in combat_rows:
+        key = str(row.get("reason_key") or "")
+        reason = str(row.get("reason") or "").lower()
+        is_runby = key == "ling_runby_split" or "run-by" in reason
+        is_dive = bool(row.get("full_pack_dive")) or key in (
+            "ling_worker_pressure",
+            "ling_flood_expanded",
+            "ling_flood_continue_main",
+        )
+        if is_runby:
+            saw_runby = True
+        elif saw_runby and is_dive:
+            flags.append("chat_redive_after_runby")
+            break
+    # Long army presence with only DEFEND tip/rest and no dive ever — OK for
+    # late contain; flag when we never announced a dive but had early army.
+    early = [s for s in samples if float(s.t) <= 180.0]
+    if early and max(int(s.own_army_n) for s in early) >= 8:
+        if combat_rows and not any(
+            r.get("full_pack_dive")
+            or r.get("reason_key")
+            in (
+                "ling_worker_pressure",
+                "ling_flood_expanded",
+                "ling_flood_continue_main",
+            )
+            for r in combat_rows
+        ):
+            flags.append("chat_no_early_dive_intent")
+    # L20: tip-12 expo harass while the Roach / upgrade attack gate should push.
+    for row in combat_rows:
+        tip = row.get("tip")
+        if tip is None or int(tip) < 12:
+            continue
+        key = str(row.get("reason_key") or "")
+        reason = str(row.get("reason") or "").lower()
+        is_expo = key == "unprotected_expo" or "harassing expo" in reason
+        if not is_expo:
+            continue
+        near = _sample_near_t(samples, float(row.get("t") or 0.0))
+        if near is None:
+            continue
+        ups = sample_upgrades(near)
+        if (
+            roach_count(near.own_comp) >= _TIP12_ROACH_WAVE
+            or "TUNNELINGCLAWS" in ups
+            or "GLIALRECONSTITUTION" in ups
+        ):
+            flags.append("chat_tip12_blocks_roach_push")
+            break
+    return flags
+
+
+def analyze_post_switch_expand(
+    chat_summary: Dict[str, Any],
+    samples: Sequence[Sample],
+) -> Tuple[List[str], Dict[str, Any]]:
+    """
+    After ``switch → roach_contain|roach_transition``: expect ~12-drone pause
+    then expand — not more drones / gas / warren on 1-base.
+
+    Returns ``(flags, detail)``. Detail is empty when no relevant switch.
+    """
+    intent = list(chat_summary.get("teacher_intent") or [])
+    switch = next(
+        (
+            r
+            for r in intent
+            if r.get("kind") == "strategy_switch"
+            and str(r.get("to") or "") in _EXPAND_FIRST_SWITCHES
+        ),
+        None,
+    )
+    if switch is None or not samples:
+        return [], {}
+
+    switch_t = float(switch.get("t") or 0.0)
+    to_name = str(switch.get("to") or "")
+    after = [s for s in samples if float(s.t) + 1e-6 >= switch_t]
+    if not after:
+        return [], {}
+
+    one_base: List[Sample] = []
+    expand_t: Optional[float] = None
+    for s in after:
+        if int(s.own_bases) >= 2:
+            expand_t = float(s.t)
+            break
+        one_base.append(s)
+
+    if not one_base:
+        # Already 2-base at switch — nothing to flag for drone-before-expand.
+        detail = {
+            "switch_to": to_name,
+            "switch_t": round(switch_t, 1),
+            "switch_t_fmt": format_time(switch_t),
+            "expand_t": round(switch_t, 1),
+            "expand_t_fmt": format_time(switch_t),
+            "one_base_s": 0.0,
+            "drones_at_switch": int(after[0].own_workers),
+            "peak_drones_1base": int(after[0].own_workers),
+            "drones_gained_1base": 0,
+            "gas_before_expand_s": 0.0,
+            "warren_before_expand": False,
+        }
+        return [], detail
+
+    drones_at_switch = int(one_base[0].own_workers)
+    peak_drones = max(int(s.own_workers) for s in one_base)
+    drones_gained = max(0, peak_drones - drones_at_switch)
+    t1 = float(one_base[-1].t)
+    # Time until 2nd base (or last 1-base sample if never expanded).
+    one_base_s = max(0.0, (expand_t if expand_t is not None else t1) - switch_t)
+
+    # Gas mining while still 1-base after switch (should be 0 pre-expand).
+    times = [float(s.t) for s in one_base]
+    gases = [int(getattr(s, "workers_on_gas", 0) or 0) for s in one_base]
+    if expand_t is not None:
+        times.append(float(expand_t))
+        gases.append(gases[-1])
+    gas_s = 0.0
+    for i in range(len(times) - 1):
+        if gases[i] > 0:
+            gas_s += max(0.0, times[i + 1] - times[i])
+
+    warren_before = any(
+        int((s.structures or {}).get("ROACHWARREN", 0) or 0) >= 1 for s in one_base
+    )
+
+    detail: Dict[str, Any] = {
+        "switch_to": to_name,
+        "switch_t": round(switch_t, 1),
+        "switch_t_fmt": format_time(switch_t),
+        "expand_t": round(expand_t, 1) if expand_t is not None else None,
+        "expand_t_fmt": format_time(expand_t) if expand_t is not None else None,
+        "one_base_s": round(one_base_s, 1),
+        "drones_at_switch": drones_at_switch,
+        "peak_drones_1base": peak_drones,
+        "drones_gained_1base": drones_gained,
+        "gas_before_expand_s": round(gas_s, 1),
+        "warren_before_expand": bool(warren_before),
+        "pre_expand_drone_cap": int(_PRE_EXPAND_DRONE_CAP),
+    }
+
+    flags: List[str] = []
+    # Droned instead of banking/expanding: grew workers on 1-base for a while.
+    if (
+        one_base_s >= _POST_SWITCH_ONE_BASE_S
+        and drones_gained >= _POST_SWITCH_DRONES_GAINED
+    ):
+        flags.append("post_switch_drone_before_expand")
+    if peak_drones > int(_PRE_EXPAND_DRONE_CAP):
+        flags.append("post_switch_drone_overshoot")
+    if gas_s >= _POST_SWITCH_GAS_BEFORE_EXPAND_S:
+        flags.append("post_switch_gas_before_expand")
+    if warren_before:
+        flags.append("warren_before_expand")
+    if expand_t is None and one_base_s >= _POST_SWITCH_ONE_BASE_S:
+        flags.append("post_switch_no_expand")
+    return flags, detail
+
+
+def type_name(unit: Any) -> str:
+    tid = getattr(unit, "type_id", None)
+    if tid is None:
+        return "Unknown"
+    return getattr(tid, "name", str(tid))
+
+
+_WORKER_NAMES = frozenset({"DRONE", "SCV", "PROBE", "MULE"})
+_NON_ARMY_NAMES = frozenset(
+    {
+        "LARVA",
+        "EGG",
+        "BANELINGCOCOON",
+        "RAVAGERCOCOON",
+        "LURKEREGG",
+        "OVERLORD",
+        "OVERLORDCOCOON",
+        "OVERSEER",
+        "OVERSEERSIEGEMODE",
+        "BROODLING",
+        "LOCUSTMP",
+        "LOCUSTMPFLYING",
+        "INTERCEPTOR",
+        "OBSERVER",
+        "OBSERVERSIEGEMODE",
+        "CHANGELING",
+        "CHANGELINGMARINE",
+        "CHANGELINGMARINESHIELD",
+        "CHANGELINGZEALOT",
+        "CHANGELINGZERGLING",
+        "CHANGELINGZERGLINGWINGS",
+    }
+)
+_STATIC_DEFENSE = frozenset(
+    {"BUNKER", "PLANETARYFORTRESS", "SPINECRAWLER", "SPORECRAWLER", "PHOTONCANNON"}
+)
+
+
+def is_worker(unit: Any) -> bool:
+    # Replay observations sometimes omit the worker flag — trust type name.
+    if type_name(unit) in _WORKER_NAMES:
+        return True
+    return bool(getattr(unit, "is_worker", False))
+
+
+def is_own_townhall(unit: Any) -> bool:
+    return type_name(unit) in {
+        "HATCHERY",
+        "LAIR",
+        "HIVE",
+        "NEXUS",
+        "COMMANDCENTER",
+        "ORBITALCOMMAND",
+        "PLANETARYFORTRESS",
+    }
+
+
+def worker_is_idle(unit: Any) -> bool:
+    """True when a worker has no orders (not gathering / returning / building)."""
+    if bool(getattr(unit, "is_idle", False)):
+        return True
+    orders = getattr(unit, "orders", None) or []
+    try:
+        return len(list(orders)) == 0
+    except TypeError:
+        return False
+
+
+def worker_is_unproductive(unit: Any) -> bool:
+    """
+    Worker that is neither mining nor building.
+
+    Covers true idle AND "running around" with move/attack orders (surplus
+    drones parked via move(hatch) looked busy to ``is_idle`` but mined nothing).
+    """
+    if bool(getattr(unit, "is_carrying_minerals", False)):
+        return False
+    if bool(getattr(unit, "is_carrying_vespene", False)):
+        return False
+    if bool(getattr(unit, "is_returning", False)):
+        return False
+    if bool(getattr(unit, "is_gathering", False)):
+        return False
+    # Building / morphing extractor.
+    orders = getattr(unit, "orders", None) or []
+    for order in orders:
+        ability = getattr(order, "ability", None) or getattr(order, "ability_id", None)
+        name = str(getattr(ability, "name", ability) or "").upper()
+        if any(k in name for k in ("BUILD", "MORPH", "HARVEST", "GATHER", "RETURN")):
+            return False
+    return True
+
+
+def _order_target_tag(unit: Any) -> Optional[int]:
+    target = getattr(unit, "order_target", None)
+    if target is None:
+        return None
+    try:
+        return int(target)
+    except (TypeError, ValueError):
+        return None
+
+
+def worker_gas_target_tag(
+    worker: Any, gas_tags: Set[int], extractors: Sequence[Any]
+) -> Optional[int]:
+    """
+    Extractor/geyser tag this drone is mining, or None if not on gas.
+
+    SC2 often keeps the geyser as order_target while gathering.
+    """
+    if bool(getattr(worker, "is_carrying_vespene", False)):
+        # Returning — still counts as a gas slot; pin to nearest extractor.
+        best = None
+        best_d = 1e9
+        for ext in extractors:
+            try:
+                d = float(worker.distance_to(ext))
+            except (TypeError, ValueError):
+                continue
+            if d < best_d:
+                best_d = d
+                best = int(getattr(ext, "tag", 0) or 0) or None
+        return best
+    if bool(getattr(worker, "is_idle", False)):
+        return None
+    if not bool(getattr(worker, "is_gathering", False)):
+        return None
+    tag = _order_target_tag(worker)
+    if tag is not None and tag in gas_tags:
+        return tag
+    return None
+
+
+def is_structure(unit: Any) -> bool:
+    return bool(getattr(unit, "is_structure", False))
+
+
+def is_army_unit(unit: Any) -> bool:
+    if is_structure(unit) or is_worker(unit):
+        return False
+    name = type_name(unit)
+    # Ignore larva / eggs / cocoons / overlords for "army fight" mass.
+    if name in _NON_ARMY_NAMES or name in _WORKER_NAMES:
+        return False
+    return True
+
+
+def is_combatant(unit: Any) -> bool:
+    """Enemy fight units (army); bunkers/cannons count as combat."""
+    name = type_name(unit)
+    if name in _STATIC_DEFENSE:
+        return True
+    return is_army_unit(unit)
+
+
+def composition(units: Sequence[Any]) -> Dict[str, int]:
+    c: Counter[str] = Counter()
+    for u in units:
+        c[type_name(u)] += 1
+    return dict(sorted(c.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def roach_count(comp: Optional[Dict[str, int]]) -> int:
+    """Surface + burrowed Roaches in a composition dict."""
+    c = comp or {}
+    return int(c.get("ROACH", 0) or 0) + int(c.get("ROACHBURROWED", 0) or 0)
+
+
+def sample_has_upgrade(sample: Sample, name: str) -> bool:
+    return str(name).upper() in {str(u).upper() for u in (sample.upgrades or ())}
+
+
+def sample_upgrades(sample: Sample) -> Set[str]:
+    return {str(u).upper() for u in (sample.upgrades or ())}
+
+
+def _post_warren_gas_context(sample: Sample) -> bool:
+    """True once Roach Warren / Roaches exist — G14 applies (not expand gas=0)."""
+    structs = dict(sample.structures or {})
+    if int(structs.get("ROACHWARREN", 0) or 0) >= 1:
+        return True
+    if int(structs.get("LAIR", 0) or 0) >= 1:
+        return True
+    return roach_count(sample.own_comp) >= 1
+
+
+def collect_upgrade_names(state: Any) -> Tuple[str, ...]:
+    """Sorted completed upgrade names from ``bot.state.upgrades``."""
+    upgrades = getattr(state, "upgrades", None) if state is not None else None
+    if upgrades is None:
+        return ()
+    names: List[str] = []
+    try:
+        for up in upgrades:
+            names.append(str(getattr(up, "name", up) or "").upper())
+    except TypeError:
+        return ()
+    return tuple(sorted({n for n in names if n}))
+
+
+def unit_orders_are_move_only(unit: Any) -> bool:
+    """True when every current order is a move/patrol (no attack / burrow)."""
+    orders = getattr(unit, "orders", None) or []
+    try:
+        order_list = list(orders)
+    except TypeError:
+        return False
+    if not order_list:
+        return False
+    saw_move = False
+    for order in order_list:
+        ability = getattr(order, "ability", None) or getattr(order, "ability_id", None)
+        name = str(getattr(ability, "name", ability) or "").upper()
+        if any(k in name for k in ("ATTACK", "BURROW", "SMART", "STOP", "HOLD")):
+            return False
+        if "MOVE" in name or "PATROL" in name or "SCANMOVE" in name:
+            saw_move = True
+            continue
+        # Unknown / build-ish order — not a park soft-lock.
+        return False
+    return saw_move
+
+
+def count_home_raid_enemies(
+    enemies: Sequence[Any],
+    bases: Sequence[Any],
+    *,
+    radius: float = _HOME_RAID_RADIUS,
+) -> int:
+    if not enemies or not bases:
+        return 0
+    n = 0
+    for e in enemies:
+        try:
+            if any(float(e.distance_to(b)) <= radius for b in bases):
+                n += 1
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return n
+
+
+def count_home_raid_roaches_move_only(
+    roaches: Sequence[Any],
+    enemies: Sequence[Any],
+    *,
+    contact_radius: float = CONTACT_RADIUS,
+) -> int:
+    """Surface Roaches move-locked while an enemy is in local contact (L18)."""
+    if not roaches or not enemies:
+        return 0
+    n = 0
+    for u in roaches:
+        if type_name(u) == "ROACHBURROWED" or bool(getattr(u, "is_burrowed", False)):
+            continue
+        if not unit_orders_are_move_only(u):
+            continue
+        try:
+            if any(float(u.distance_to(e)) <= contact_radius for e in enemies):
+                n += 1
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return n
+
+
+def centroid_xy(units: Sequence[Any]) -> Optional[Tuple[float, float]]:
+    pts = []
+    for u in units:
+        p = getattr(u, "position", None)
+        if p is None:
+            continue
+        try:
+            pts.append((float(p.x), float(p.y)))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    if not pts:
+        return None
+    return (
+        sum(p[0] for p in pts) / len(pts),
+        sum(p[1] for p in pts) / len(pts),
+    )
+
+
+def total_hp(units: Sequence[Any]) -> float:
+    total = 0.0
+    for u in units:
+        try:
+            total += float(getattr(u, "health", 0) or 0) + float(
+                getattr(u, "shield", 0) or 0
+            )
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+def dist(a: Optional[Tuple[float, float]], b: Optional[Tuple[float, float]]) -> Optional[float]:
+    if a is None or b is None:
+        return None
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def units_near(
+    units: Sequence[Any],
+    center: Optional[Tuple[float, float]],
+    radius: float,
+) -> List[Any]:
+    if center is None:
+        return []
+    out = []
+    for u in units:
+        p = getattr(u, "position", None)
+        if p is None:
+            continue
+        try:
+            if math.hypot(float(p.x) - center[0], float(p.y) - center[1]) <= radius:
+                out.append(u)
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return out
+
+
+def count_near_structures(
+    army: Sequence[Any], structures: Sequence[Any], radius: float
+) -> int:
+    if not army or not structures:
+        return 0
+    n = 0
+    for u in army:
+        up = getattr(u, "position", None)
+        if up is None:
+            continue
+        try:
+            ux, uy = float(up.x), float(up.y)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        for s in structures:
+            sp = getattr(s, "position", None)
+            if sp is None:
+                continue
+            try:
+                if math.hypot(ux - float(sp.x), uy - float(sp.y)) <= radius:
+                    n += 1
+                    break
+            except (TypeError, ValueError, AttributeError):
+                continue
+    return n
+
+
+def contact_active(
+    own_army_n: int,
+    local_enemy: int,
+    *,
+    min_own: int = MIN_OWN_ARMY,
+) -> bool:
+    return own_army_n >= min_own and local_enemy >= 1
+
+
+def build_engagements(
+    samples: Sequence[Sample],
+    *,
+    grace_s: float = ENGAGE_END_GRACE_S,
+) -> List[Engagement]:
+    """State machine over contact samples → engagement windows."""
+    engagements: List[Engagement] = []
+    active = False
+    last_contact_t = 0.0
+    start_i = 0
+    peak_own = 0
+    peak_enemy = 0
+    peak_own_comp: Dict[str, int] = {}
+    peak_enemy_comp: Dict[str, int] = {}
+    underdog = 0
+    siege = 0
+    n_samp = 0
+    hp_own0 = 0.0
+    hp_enemy0 = 0.0
+    hp_own_min = 0.0
+    hp_enemy_min = 0.0
+
+    def _close(end_i: int) -> None:
+        nonlocal active
+        if not active:
+            return
+        s0 = samples[start_i]
+        s1 = samples[end_i]
+        own_lost = max(0.0, hp_own0 - hp_own_min)
+        enemy_lost = max(0.0, hp_enemy0 - hp_enemy_min)
+        ufrac = (underdog / n_samp) if n_samp else 0.0
+        sfrac = (siege / n_samp) if n_samp else 0.0
+        flags: List[str] = []
+        if ufrac >= UNDERDOG_FRAC:
+            flags.append("underdog_dive")
+        if sfrac >= SIEGE_WHILE_ARMY_FRAC:
+            flags.append("siege_while_army")
+        engagements.append(
+            Engagement(
+                start_t=s0.t,
+                end_t=s1.t,
+                start_loop=s0.loop,
+                end_loop=s1.loop,
+                own_n_start=s0.own_army_n,
+                own_n_peak=peak_own,
+                own_n_end=s1.own_army_n,
+                enemy_n_start=s0.enemy_combat_n,
+                enemy_n_peak=peak_enemy,
+                own_comp_start=dict(s0.own_comp),
+                enemy_comp_start=dict(s0.enemy_comp),
+                own_comp_peak=dict(peak_own_comp),
+                enemy_comp_peak=dict(peak_enemy_comp),
+                own_hp_lost=round(own_lost, 1),
+                enemy_hp_lost=round(enemy_lost, 1),
+                underdog_frac=round(ufrac, 3),
+                siege_while_army_frac=round(sfrac, 3),
+                samples=n_samp,
+                flags=flags,
+            )
+        )
+        active = False
+
+    for i, s in enumerate(samples):
+        if s.contact:
+            if not active:
+                active = True
+                start_i = i
+                peak_own = s.own_army_n
+                peak_enemy = s.enemy_combat_n
+                peak_own_comp = dict(s.own_comp)
+                peak_enemy_comp = dict(s.enemy_comp)
+                underdog = 0
+                siege = 0
+                n_samp = 0
+                hp_own0 = s.own_hp
+                hp_enemy0 = s.enemy_hp
+                hp_own_min = s.own_hp
+                hp_enemy_min = s.enemy_hp
+            last_contact_t = s.t
+            n_samp += 1
+            if s.own_army_n >= peak_own:
+                peak_own = s.own_army_n
+                peak_own_comp = dict(s.own_comp)
+            if s.enemy_combat_n >= peak_enemy:
+                peak_enemy = s.enemy_combat_n
+                peak_enemy_comp = dict(s.enemy_comp)
+            hp_own_min = min(hp_own_min, s.own_hp)
+            hp_enemy_min = min(hp_enemy_min, s.enemy_hp)
+            if s.local_own < s.local_enemy:
+                underdog += 1
+            # Siege pressure: own units chewing buildings while enemy army present.
+            if s.local_enemy >= 3 and s.own_army_n > 0:
+                if (s.near_structure_own / max(1, s.own_army_n)) >= 0.35:
+                    siege += 1
+        elif active and (s.t - last_contact_t) >= grace_s:
+            # End at last contact sample index.
+            end_i = i - 1
+            while end_i > start_i and not samples[end_i].contact:
+                end_i -= 1
+            _close(max(start_i, end_i))
+
+    if active:
+        end_i = len(samples) - 1
+        while end_i > start_i and not samples[end_i].contact:
+            end_i -= 1
+        _close(max(start_i, end_i))
+    return engagements
+
+
+def idle_with_army_seconds(samples: Sequence[Sample]) -> float:
+    """
+    Cumulative time with a sizable army and visible enemy combatants but no contact.
+    """
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        idle = (
+            a.own_army_n >= IDLE_MIN_ARMY
+            and a.enemy_combat_n >= 1
+            and not a.contact
+        )
+        if idle:
+            total += max(0.0, b.t - a.t)
+    return total
+
+
+def idle_workers_seconds(samples: Sequence[Sample]) -> float:
+    """Cumulative time with many idle (order-less) workers."""
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        if a.idle_workers >= IDLE_WORKERS_MIN:
+            total += max(0.0, b.t - a.t)
+    return total
+
+
+def unproductive_workers_seconds(samples: Sequence[Sample]) -> float:
+    """Cumulative time with many non-mining workers (idle or wandering)."""
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        n = int(getattr(a, "unproductive_workers", 0) or 0)
+        if n >= UNPRODUCTIVE_WORKERS_MIN:
+            total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+def peak_surplus_workers(samples: Sequence[Sample]) -> int:
+    """
+    Peak workers above soft saturation (16 mineral / base + small gas buffer).
+
+    Matches SpeedMiningController trimming surplus mineral drones to idle.
+    """
+    peak = 0
+    for s in samples:
+        bases = max(1, int(s.own_bases))
+        cap = bases * MAX_MINERAL_WORKERS_PER_BASE + bases * 3  # +gas
+        surplus = int(s.own_workers) - cap - SURPLUS_WORKERS_MARGIN
+        if surplus > peak:
+            peak = surplus
+    return peak
+
+
+def max_bases(samples: Sequence[Sample]) -> int:
+    return max((int(s.own_bases) for s in samples), default=0)
+
+
+def bank_skew_seconds(
+    samples: Sequence[Sample], *, gas_heavy: bool
+) -> float:
+    """
+    Seconds floating a high bank of one resource while the other is low.
+
+    ``gas_heavy=True`` → lots of vespene, few minerals (cannot spend gas tech /
+    Roaches). ``False`` → mineral bank with empty gas (Baneling Nest / Roach
+    morph starved).
+    """
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        hi = int(a.vespene) if gas_heavy else int(a.minerals)
+        lo = int(a.minerals) if gas_heavy else int(a.vespene)
+        if hi >= BANK_HIGH and lo <= BANK_LOW:
+            total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+def missing_midgame_tech(samples: Sequence[Sample]) -> List[str]:
+    """
+    Structures the BO expects mid-game that never appear.
+
+    Flags when we are past ``TECH_CHECK_T`` with gas / army online but no nest
+    or warren (typical ling→bane / ling→roach transition failure).
+    """
+    late = [s for s in samples if s.t >= TECH_CHECK_T]
+    if not late:
+        return []
+    last = late[-1]
+    structs = dict(last.structures or {})
+    peak_gas = max((int(s.vespene) for s in late), default=0)
+    peak_army = max((int(s.own_army_n) for s in late), default=0)
+    had_extractor = any(
+        int((s.structures or {}).get("EXTRACTOR", 0)) >= 1 for s in late
+    )
+    missing: List[str] = []
+    if had_extractor and peak_gas >= 100 and peak_army >= 8:
+        if int(structs.get("BANELINGNEST", 0)) < 1 and int(
+            structs.get("ROACHWARREN", 0)
+        ) < 1:
+            missing.append("missing_gas_tech")  # neither nest nor warren
+        if int(structs.get("SPAWNINGPOOL", 0)) < 1:
+            missing.append("missing_pool")
+    # Sliding-window flat gas (old whole-mid max-min missed 72→22 then flat).
+    if _resource_income_stalled(
+        samples, resource="vespene", structure="EXTRACTOR", after_t=180.0
+    ):
+        missing.append("gas_income_stalled")
+    if _resource_income_stalled(
+        samples, resource="minerals", structure="HATCHERY", after_t=180.0
+    ):
+        missing.append("mineral_income_stalled")
+    return missing
+
+
+# Sustained flat bank with workers + structure alive → mining not producing.
+_INCOME_STALL_WINDOW_S = 60.0
+_INCOME_STALL_FLAT = 2
+_INCOME_STALL_MIN_WORKERS = 8
+
+
+def _resource_income_stalled(
+    samples: Sequence[Sample],
+    *,
+    resource: str,
+    structure: str,
+    after_t: float,
+) -> bool:
+    """True if any ~60s window after ``after_t`` has a flat bank with workers."""
+    mid = [s for s in samples if s.t >= after_t]
+    if len(mid) < 8:
+        return False
+    for i, a in enumerate(mid):
+        window = []
+        for b in mid[i:]:
+            if float(b.t) - float(a.t) > _INCOME_STALL_WINDOW_S:
+                break
+            window.append(b)
+        if len(window) < 8:
+            continue
+        if max(int((s.structures or {}).get(structure, 0)) for s in window) < 1:
+            continue
+        if max(int(s.own_workers) for s in window) < _INCOME_STALL_MIN_WORKERS:
+            continue
+        vals = [int(getattr(s, resource, 0) or 0) for s in window]
+        if max(vals) - min(vals) <= _INCOME_STALL_FLAT:
+            return True
+    return False
+
+
+def gas_oversaturated_seconds(samples: Sequence[Sample]) -> float:
+    """Seconds with more gas drones than 3 × ready extractors (thrash risk)."""
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        ext = int(getattr(a, "extractors", 0) or 0)
+        on_gas = int(getattr(a, "workers_on_gas", 0) or 0)
+        if ext >= 1 and on_gas > 3 * ext:
+            total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+def gas_undersaturated_seconds(samples: Sequence[Sample]) -> float:
+    """Seconds with extractors up but fewer than 2 gas drones (wasted geyser)."""
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        ext = int(getattr(a, "extractors", 0) or 0)
+        on_gas = int(getattr(a, "workers_on_gas", 0) or 0)
+        workers = int(a.own_workers)
+        if ext >= 1 and workers >= 10 and on_gas < min(2, 3 * ext):
+            total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+def gas_target_switch_rate(samples: Sequence[Sample]) -> float:
+    """
+    Gas-worker target changes per second after 3:00 with ≥2 extractors.
+
+    High rate + many gas drones ⇒ drones bouncing extractor↔extractor
+    (user observation: 7 drones thrash, zero income).
+    """
+    mid = [
+        s
+        for s in samples
+        if s.t >= 180.0 and int(getattr(s, "extractors", 0) or 0) >= 2
+    ]
+    if len(mid) < 2:
+        return 0.0
+    switches = sum(int(getattr(s, "gas_target_switches", 0) or 0) for s in mid)
+    duration = float(mid[-1].t) - float(mid[0].t)
+    if duration <= 1.0:
+        return 0.0
+    return switches / duration
+
+
+def no_attack_pressure_seconds(samples: Sequence[Sample]) -> float:
+    """Army sitting at home with enemies alive and never contacting."""
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        near_enemy = (
+            a.dist_to_enemy_main is not None and float(a.dist_to_enemy_main) <= 25.0
+        )
+        if (
+            int(a.own_army_n) >= NO_ATTACK_ARMY
+            and int(a.enemy_combat_n) >= 1
+            and not a.contact
+            and not near_enemy
+        ):
+            total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+def no_scout_seconds(samples: Sequence[Sample]) -> float:
+    """Overlords never leave the home pocket toward the enemy."""
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        if int(a.overlord_n) < 1:
+            continue
+        d = a.overlord_min_dist_enemy
+        # Still parked near our side of the map (far from enemy main).
+        if d is None or float(d) >= SCOUT_HOME_RADIUS:
+            total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+# Economy flags: thrash / saturation (resource gathering is core SC2).
+_GAS_OVERSAT_S = 30.0
+_GAS_UNDERSAT_S = 45.0
+_GAS_THRASH_RATE = 0.35  # target switches / second with dual gas
+
+
+def gas_bleed_with_mineral_bank_seconds(samples: Sequence[Sample]) -> float:
+    """
+    G14: post-warren minerals banked while gas drones are empty / undersat.
+
+    Expand/saturate gas=0 is excluded via warren / Roach / Lair context.
+    """
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        if not _post_warren_gas_context(a):
+            continue
+        if int(a.minerals) < _G14_MINERAL_BANK:
+            continue
+        ext = int(getattr(a, "extractors", 0) or 0)
+        on_gas = int(getattr(a, "workers_on_gas", 0) or 0)
+        if ext < 1:
+            continue
+        # Empty gas or below ~2/3 of seats while minerals sit high.
+        seats = min(3 * ext, 6)
+        if on_gas == 0 or on_gas < min(2, seats):
+            total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+def dual_gas_stall_seconds(samples: Sequence[Sample]) -> float:
+    """
+    G14: mineral bank + 2-base/Lair economy stuck on a single extractor.
+    """
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        if int(a.minerals) < _G14_MINERAL_BANK:
+            continue
+        if int(getattr(a, "extractors", 0) or 0) != 1:
+            continue
+        structs = dict(a.structures or {})
+        two_base = int(a.own_bases) >= 2 or int(structs.get("LAIR", 0) or 0) >= 1
+        if not two_base and not _post_warren_gas_context(a):
+            continue
+        if int(a.own_workers) < 14:
+            continue
+        total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+def home_guard_move_soft_lock_seconds(samples: Sequence[Sample]) -> float:
+    """L18: home raid with ≥N Roaches move-only (not attacking)."""
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        if int(getattr(a, "home_raid_enemies", 0) or 0) < 1:
+            continue
+        if int(getattr(a, "home_raid_roaches_move_only", 0) or 0) < _HOME_GUARD_MOVE_ONLY_MIN:
+            continue
+        total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+def diagnose_tunneling_claws(
+    samples: Sequence[Sample], engagements: Sequence[Engagement]
+) -> List[str]:
+    """
+    L21: Claws finished, Roaches fight and take damage, never burrow.
+    """
+    claws_samples = [s for s in samples if sample_has_upgrade(s, "TUNNELINGCLAWS")]
+    if not claws_samples:
+        return []
+    t0 = float(claws_samples[0].t)
+    after = [s for s in samples if float(s.t) >= t0]
+    if max(int(getattr(s, "burrowed_roaches", 0) or 0) for s in after) > 0:
+        return []
+    peak_roaches = max((roach_count(s.own_comp) for s in after), default=0)
+    if peak_roaches < _CLAWS_UNUSED_MIN_ROACHES:
+        return []
+    hurt = False
+    for e in engagements:
+        if float(e.end_t) < t0:
+            continue
+        if float(e.own_hp_lost) < _CLAWS_UNUSED_HP_LOST:
+            continue
+        if (
+            roach_count(e.own_comp_peak) >= _CLAWS_UNUSED_MIN_ROACHES
+            or roach_count(e.own_comp_start) >= _CLAWS_UNUSED_MIN_ROACHES
+        ):
+            hurt = True
+            break
+    if not hurt:
+        return []
+    return ["tunneling_claws_unused"]
+
+
+def diagnose_game(
+    samples: Sequence[Sample], engagements: Sequence[Engagement]
+) -> List[str]:
+    flags: List[str] = []
+    idle_s = idle_with_army_seconds(samples)
+    if idle_s >= IDLE_WITH_ARMY_S:
+        flags.append("idle_with_army")
+    idle_w = idle_workers_seconds(samples)
+    if idle_w >= IDLE_WORKERS_S:
+        flags.append("idle_workers")
+    unprod_s = unproductive_workers_seconds(samples)
+    if unprod_s >= UNPRODUCTIVE_WORKERS_S:
+        # Includes move-to-hatch wanderers that ``idle_workers`` misses.
+        flags.append("unproductive_workers")
+    if peak_surplus_workers(samples) >= IDLE_WORKERS_MIN:
+        flags.append("surplus_workers")
+    # Stalled on ≤2 bases while floating a big worker count late game.
+    if samples and max_bases(samples) <= 2:
+        late = [s for s in samples if s.t >= 360.0]
+        if late and max(s.own_workers for s in late) >= 40:
+            flags.append("expand_stall")
+    if bank_skew_seconds(samples, gas_heavy=True) >= BANK_SKEW_S:
+        flags.append("bank_gas_starved")  # gas bank, no minerals to spend
+    if bank_skew_seconds(samples, gas_heavy=False) >= BANK_SKEW_S:
+        flags.append("bank_minerals_starved")  # mineral bank, no gas
+    if gas_oversaturated_seconds(samples) >= _GAS_OVERSAT_S:
+        flags.append("gas_oversaturated")  # >3 drones / extractor
+    if gas_undersaturated_seconds(samples) >= _GAS_UNDERSAT_S:
+        flags.append("gas_undersaturated")
+    thrash = gas_target_switch_rate(samples)
+    if thrash >= _GAS_THRASH_RATE:
+        # Dual-gas drones bouncing between extractors → near-zero income.
+        flags.append("gas_worker_thrash")
+    if gas_bleed_with_mineral_bank_seconds(samples) >= _G14_GAS_BLEED_S:
+        flags.append("gas_bleed_with_mineral_bank")
+    if dual_gas_stall_seconds(samples) >= _DUAL_GAS_STALL_S:
+        flags.append("dual_gas_stall")
+    if home_guard_move_soft_lock_seconds(samples) >= _HOME_GUARD_SOFT_LOCK_S:
+        flags.append("home_guard_move_soft_lock")
+    for f in diagnose_tunneling_claws(samples, engagements):
+        if f not in flags:
+            flags.append(f)
+    for f in missing_midgame_tech(samples):
+        if f not in flags:
+            flags.append(f)
+    if no_attack_pressure_seconds(samples) >= NO_ATTACK_S and not engagements:
+        flags.append("no_attack")
+    elif no_attack_pressure_seconds(samples) >= NO_ATTACK_S:
+        flags.append("late_attack")
+    if no_scout_seconds(samples) >= NO_SCOUT_S:
+        flags.append("no_scout")
+    for e in engagements:
+        for f in e.flags:
+            if f not in flags:
+                flags.append(f)
+    return flags
+
+
+def format_time(t: float) -> str:
+    m = int(t // 60)
+    s = int(t % 60)
+    return f"{m:02d}:{s:02d}"
+
+
+def engagement_to_dict(e: Engagement) -> Dict[str, Any]:
+    d = asdict(e)
+    d["start"] = format_time(e.start_t)
+    d["end"] = format_time(e.end_t)
+    d["duration_s"] = round(e.end_t - e.start_t, 1)
+    trade = None
+    if e.own_hp_lost > 1e-3:
+        trade = round(e.enemy_hp_lost / e.own_hp_lost, 2)
+    d["trade_ratio_enemy_per_own_hp"] = trade
+    return d
+
+
+def write_report(
+    *,
+    replay_path: Path,
+    result: Optional[str],
+    samples: Sequence[Sample],
+    engagements: Sequence[Engagement],
+    curve: Sequence[Dict[str, Any]],
+    out_json: Path,
+    out_md: Path,
+    chat_events: Optional[Sequence[ChatEvent]] = None,
+    teacher_player_id: int = 1,
+) -> Dict[str, Any]:
+    flags = diagnose_game(samples, engagements)
+    chat_summary = summarize_chat(
+        chat_events or [], teacher_player_id=int(teacher_player_id)
+    )
+    for f in diagnose_chat(chat_summary, samples, engagements):
+        if f not in flags:
+            flags.append(f)
+    post_switch_flags, post_switch_eco = analyze_post_switch_expand(
+        chat_summary, samples
+    )
+    for f in post_switch_flags:
+        if f not in flags:
+            flags.append(f)
+    idle_s = round(idle_with_army_seconds(samples), 1)
+    idle_w_s = round(idle_workers_seconds(samples), 1)
+    unprod_s = round(unproductive_workers_seconds(samples), 1)
+    surplus = peak_surplus_workers(samples)
+    bases = max_bases(samples)
+    peak_workers = max((int(s.own_workers) for s in samples), default=0)
+    peak_idle_w = max((int(s.idle_workers) for s in samples), default=0)
+    peak_unprod = max(
+        (int(getattr(s, "unproductive_workers", 0) or 0) for s in samples), default=0
+    )
+    peak_on_gas = max(
+        (int(getattr(s, "workers_on_gas", 0) or 0) for s in samples), default=0
+    )
+    peak_ext = max((int(getattr(s, "extractors", 0) or 0) for s in samples), default=0)
+    peak_mins = max(
+        (int(s.minerals) for s in samples),
+        default=max((int(r.get("minerals") or 0) for r in curve), default=0),
+    )
+    peak_gas = max((int(s.vespene) for s in samples), default=0)
+    peak_burrowed = max(
+        (int(getattr(s, "burrowed_roaches", 0) or 0) for s in samples), default=0
+    )
+    final_ups = list(samples[-1].upgrades) if samples else []
+    gas_skew_s = round(bank_skew_seconds(samples, gas_heavy=True), 1)
+    min_skew_s = round(bank_skew_seconds(samples, gas_heavy=False), 1)
+    thrash_rate = round(gas_target_switch_rate(samples), 3)
+    last_structs = dict((samples[-1].structures if samples else {}) or {})
+    report: Dict[str, Any] = {
+        "replay": str(replay_path).replace("\\", "/"),
+        "replay_name": replay_path.name,
+        "result": result,
+        "flags": flags,
+        "idle_with_army_s": idle_s,
+        "idle_workers_s": idle_w_s,
+        "unproductive_workers_s": unprod_s,
+        "peak_idle_workers": peak_idle_w,
+        "peak_unproductive_workers": peak_unprod,
+        "peak_workers": peak_workers,
+        "peak_surplus_workers": surplus,
+        "peak_workers_on_gas": peak_on_gas,
+        "peak_extractors": peak_ext,
+        "gas_target_switch_rate": thrash_rate,
+        "gas_oversaturated_s": round(gas_oversaturated_seconds(samples), 1),
+        "gas_undersaturated_s": round(gas_undersaturated_seconds(samples), 1),
+        "gas_bleed_with_mineral_bank_s": round(
+            gas_bleed_with_mineral_bank_seconds(samples), 1
+        ),
+        "dual_gas_stall_s": round(dual_gas_stall_seconds(samples), 1),
+        "home_guard_move_soft_lock_s": round(
+            home_guard_move_soft_lock_seconds(samples), 1
+        ),
+        "peak_burrowed_roaches": peak_burrowed,
+        "final_upgrades": final_ups,
+        "max_bases": bases,
+        "peak_minerals": peak_mins,
+        "peak_vespene": peak_gas,
+        "bank_gas_starved_s": gas_skew_s,
+        "bank_minerals_starved_s": min_skew_s,
+        "final_structures": last_structs,
+        "no_attack_s": round(no_attack_pressure_seconds(samples), 1),
+        "no_scout_s": round(no_scout_seconds(samples), 1),
+        "engagement_count": len(engagements),
+        "engagements": [engagement_to_dict(e) for e in engagements],
+        "chat": chat_summary,
+        "post_switch_eco": post_switch_eco,
+        "curve": list(curve),
+        "sample_count": len(samples),
+    }
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    lines = [
+        f"# Combat report: `{replay_path.name}`",
+        "",
+        f"- result: **{result}**",
+        f"- engagements: **{len(engagements)}**",
+        f"- teacher combat chat lines: **{chat_summary.get('teacher_combat_count', 0)}**",
+        f"- idle_with_army: **{idle_s}s**",
+        f"- idle_workers: **{idle_w_s}s** (peak idle {peak_idle_w})",
+        f"- unproductive_workers: **{unprod_s}s** "
+        f"(peak {peak_unprod} — idle + wandering)",
+        f"- workers / bases: **{peak_workers}** / **{bases}** "
+        f"(surplus vs 16+gas/base: {surplus})",
+        f"- gas mining: peak **{peak_on_gas}** on gas / **{peak_ext}** extractors "
+        f"(thrash rate {thrash_rate}/s, oversat {report['gas_oversaturated_s']}s, "
+        f"undersat {report['gas_undersaturated_s']}s, "
+        f"G14 bleed {report['gas_bleed_with_mineral_bank_s']}s, "
+        f"dual-gas stall {report['dual_gas_stall_s']}s)",
+        f"- bank: peak **{peak_mins}m / {peak_gas}g** "
+        f"(gas-starved {gas_skew_s}s, mineral-starved {min_skew_s}s)",
+        f"- claws / home-guard: peak burrowed Roaches **{peak_burrowed}**, "
+        f"move soft-lock **{report['home_guard_move_soft_lock_s']}s**, "
+        f"upgrades@end `{final_ups}`",
+        f"- structures@end: `{last_structs}`",
+        f"- no_attack / no_scout: **{report['no_attack_s']}s** / "
+        f"**{report['no_scout_s']}s**",
+        f"- flags: {', '.join(flags) if flags else '(none)'}",
+        "",
+        "## Teacher chat (combat intent)",
+        "",
+    ]
+    intent_rows = list(chat_summary.get("teacher_intent") or [])
+    if not intent_rows:
+        lines.append(
+            "_No Teacher combat/strategy chat parsed. "
+            "Extend `format_combat_status_chat` / `chat_send` so the analyzer "
+            "can see intent._"
+        )
+        lines.append("")
+    else:
+        lines.extend(
+            [
+                f"- reason counts: `{chat_summary.get('reason_counts')}`",
+                f"- intent transitions: **{len(chat_summary.get('transitions') or [])}**",
+                "",
+                "| t | kind | command | reason | message |",
+                "|---|------|---------|--------|---------|",
+            ]
+        )
+        for row in intent_rows:
+            lines.append(
+                f"| {row.get('t_fmt')} | {row.get('kind')} | "
+                f"{row.get('command') or row.get('to') or '-'} | "
+                f"{row.get('reason_key') or row.get('reason') or '-'} | "
+                f"`{row.get('message')}` |"
+            )
+        lines.append("")
+        transitions = list(chat_summary.get("transitions") or [])
+        if transitions:
+            lines.append("### Intent transitions")
+            lines.append("")
+            for tr in transitions:
+                lines.append(
+                    f"- {tr.get('t_fmt')}: `{tr.get('from')}` → `{tr.get('to')}`"
+                )
+            lines.append("")
+    if post_switch_eco:
+        lines.extend(
+            [
+                "## Post-switch expand (roach_contain / roach_transition)",
+                "",
+                f"- switch: **{post_switch_eco.get('switch_t_fmt')}** → "
+                f"`{post_switch_eco.get('switch_to')}`",
+                f"- natural online: **"
+                f"{post_switch_eco.get('expand_t_fmt') or 'never'}** "
+                f"({post_switch_eco.get('one_base_s')}s still 1-base)",
+                f"- drones at switch → peak on 1-base: **"
+                f"{post_switch_eco.get('drones_at_switch')} → "
+                f"{post_switch_eco.get('peak_drones_1base')}** "
+                f"(+{post_switch_eco.get('drones_gained_1base')}; "
+                f"cap {post_switch_eco.get('pre_expand_drone_cap')})",
+                f"- gas workers while 1-base: **"
+                f"{post_switch_eco.get('gas_before_expand_s')}s**",
+                f"- warren before expand: **"
+                f"{post_switch_eco.get('warren_before_expand')}**",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "## Engagements",
+            "",
+        ]
+    )
+    if not engagements:
+        lines.append("_No army contact windows detected._")
+    for i, e in enumerate(engagements, 1):
+        d = engagement_to_dict(e)
+        lines.extend(
+            [
+                f"### #{i} {d['start']}–{d['end']} ({d['duration_s']}s)",
+                "",
+                f"- own army start/peak/end: **{e.own_n_start}/{e.own_n_peak}/{e.own_n_end}**",
+                f"- enemy combat start/peak: **{e.enemy_n_start}/{e.enemy_n_peak}**",
+                f"- own comp @start: `{e.own_comp_start}`",
+                f"- enemy comp @start: `{e.enemy_comp_start}`",
+                f"- HP lost own/enemy: **{e.own_hp_lost} / {e.enemy_hp_lost}**"
+                + (
+                    f" (trade {d['trade_ratio_enemy_per_own_hp']})"
+                    if d["trade_ratio_enemy_per_own_hp"] is not None
+                    else ""
+                ),
+                f"- underdog_frac: {e.underdog_frac} | siege_while_army_frac: {e.siege_while_army_frac}",
+                f"- flags: {', '.join(e.flags) if e.flags else '(none)'}",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "## Army curve (≈5s)",
+            "",
+            "| t | own_army | enemy_combat | workers | idle_w | bases | minerals |",
+            "|---|----------|--------------|---------|--------|-------|----------|",
+        ]
+    )
+    for row in curve:
+        lines.append(
+            f"| {row['t_fmt']} | {row['own_army']} | {row['enemy_combat']} | "
+            f"{row['own_workers']} | {row.get('idle_workers', '-')} | "
+            f"{row.get('own_bases', '-')} | {row.get('minerals', '-') } |"
+        )
+    lines.append("")
+    out_md.write_text("\n".join(lines), encoding="utf-8")
+    return report
+
+
+def write_index(reports: Sequence[Dict[str, Any]], path: Path) -> None:
+    # Merge with any existing JSON reports in the same directory so single-file
+    # re-runs do not wipe the index.
+    by_name: Dict[str, Dict[str, Any]] = {}
+    if path.parent.is_dir():
+        for jp in sorted(path.parent.glob("*.json")):
+            try:
+                data = json.loads(jp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            name = str(data.get("replay_name") or jp.stem)
+            by_name[name] = data
+    for r in reports:
+        name = str(r.get("replay_name") or "")
+        if name:
+            by_name[name] = r
+    merged = [by_name[k] for k in sorted(by_name.keys())]
+
+    lines = [
+        "# Teacher combat analysis index",
+        "",
+        "| Replay | Result | Fights | Chat | First fight | Peak own/enemy | Workers/bases | Idle_w | Peak mins | Flags |",
+        "|--------|--------|--------|------|-------------|----------------|---------------|--------|-----------|-------|",
+    ]
+    for r in merged:
+        engs = r.get("engagements") or []
+        first = engs[0]["start"] if engs else "-"
+        if engs:
+            peak_o = max(e["own_n_peak"] for e in engs)
+            peak_e = max(e["enemy_n_peak"] for e in engs)
+            peak = f"{peak_o}/{peak_e}"
+        else:
+            peak = "-"
+        flags = ", ".join(r.get("flags") or []) or "-"
+        pm = r.get("peak_minerals", "-")
+        wb = f"{r.get('peak_workers', '-')}/{r.get('max_bases', '-')}"
+        iw = r.get("peak_idle_workers", "-")
+        chat = (r.get("chat") or {}) if isinstance(r.get("chat"), dict) else {}
+        chat_n = chat.get("teacher_combat_count", "-")
+        lines.append(
+            f"| `{r.get('replay_name')}` | {r.get('result')} | {r.get('engagement_count')} "
+            f"| {chat_n} | {first} | {peak} | {wb} | {iw} | {pm} | {flags} |"
+        )
+    lines.append("")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+async def _observe_replay(
+    replay_path: Path,
+    ai: Any,
+    *,
+    player_id: int,
+    observed_id: int,
+) -> Any:
+    """
+    Like ``sc2.main.run_replay``, but passes ``player_id`` into ``_play_replay``.
+
+    Stock ``run_replay`` hardcodes ``player_id=0`` (true observer / Race.NoRace),
+    which breaks unit alliance buckets we need for combat stats.
+    """
+    from sc2.main import _play_replay, _setup_replay, get_replay_version
+    from sc2.sc2process import KillSwitch, SC2Process
+
+    base_build, data_version = get_replay_version(str(replay_path))
+    # Avoid leftover SC2 handles from a previous replay in this process.
+    KillSwitch._to_kill.clear()
+    async with SC2Process(
+        fullscreen=False, base_build=base_build, data_hash=data_version
+    ) as server:
+        client = await _setup_replay(server, str(replay_path), False, observed_id)
+        return await _play_replay(client, ai, realtime=False, player_id=player_id)
+
+
+def analyze_replay_with_sc2(
+    replay_path: Path,
+    out_dir: Path,
+    *,
+    observed_id: int = 1,
+    sc2path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Launch SC2 observer and build a combat report for one replay."""
+    from sc2.data import Result
+    from sc2.observer_ai import ObserverAI
+
+    if sc2path:
+        os.environ["SC2PATH"] = str(sc2path)
+
+    replay_path = replay_path.resolve()
+    stem = replay_path.stem
+    out_json = out_dir / f"{stem}.json"
+    out_md = out_dir / f"{stem}.md"
+    # Teacher is always player 1 in our matrix saves.
+    player_id = int(observed_id) if int(observed_id) > 0 else 1
+
+    samples: List[Sample] = []
+    curve: List[Dict[str, Any]] = []
+    chat_events: List[ChatEvent] = []
+    end_result: List[Optional[str]] = [None]
+    enemy_main: List[Optional[Tuple[float, float]]] = [None]
+    prev_gas_targets: Dict[int, int] = {}
+    seen_chat: Set[Tuple[int, int, str]] = set()
+
+    class CombatObserver(ObserverAI):
+        # ObserverAI is incomplete vs BotAIInternal.issue_events — stub extras.
+        async def on_unit_type_changed(self, unit: Any, previous_type: Any) -> None:
+            return
+
+        async def on_unit_took_damage(self, unit: Any, amount_damage_taken: float) -> None:
+            return
+
+        async def on_enemy_unit_entered_vision(self, unit: Any) -> None:
+            return
+
+        async def on_enemy_unit_left_vision(self, unit_tag: int) -> None:
+            return
+
+        async def on_start(self) -> None:
+            # Faster than frame-by-frame; samples still hit every ~16 loops.
+            try:
+                self.client.game_step = SAMPLE_EVERY_LOOPS
+            except Exception:
+                pass
+            # Prefer enemy start furthest from us if available.
+            own = getattr(self, "start_location", None)
+            locs = list(getattr(self, "enemy_start_locations", None) or [])
+            if locs:
+                if own is not None:
+                    far = max(locs, key=lambda p: float(p.distance_to(own)))
+                else:
+                    far = locs[0]
+                enemy_main[0] = (float(far.x), float(far.y))
+
+        async def on_step(self, iteration: int) -> None:
+            loop = int(self.state.game_loop)
+            # Always harvest chat (SC2 delivers messages since last observation).
+            for ev in collect_state_chat(
+                self.state,
+                t=float(getattr(self, "time", 0.0) or 0.0),
+                loop=loop,
+                teacher_player_id=player_id,
+            ):
+                key = (int(ev.loop), int(ev.player_id), ev.message)
+                if key in seen_chat:
+                    continue
+                seen_chat.add(key)
+                chat_events.append(ev)
+
+            if loop % SAMPLE_EVERY_LOOPS != 0 and iteration != 0:
+                return
+
+            own_army = [u for u in self.units if is_army_unit(u)]
+            enemy_all = list(self.enemy_units) + list(self.enemy_structures)
+            enemy_combat = [u for u in enemy_all if is_combatant(u)]
+            enemy_structs = [u for u in self.enemy_structures if is_structure(u)]
+            workers = [u for u in self.units if is_worker(u)]
+            bases = [u for u in self.units if is_own_townhall(u)]
+            if not bases:
+                bases = [
+                    u
+                    for u in list(getattr(self, "structures", []) or [])
+                    if is_own_townhall(u)
+                ]
+            idle_w = sum(1 for w in workers if worker_is_idle(w))
+            unprod_w = sum(1 for w in workers if worker_is_unproductive(w))
+            minerals = int(getattr(self, "minerals", 0) or 0)
+            vespene = int(getattr(self, "vespene", 0) or 0)
+            upgrades = collect_upgrade_names(getattr(self, "state", None))
+            burrowed_roaches = sum(
+                1
+                for u in own_army
+                if type_name(u) == "ROACHBURROWED"
+                or (
+                    type_name(u) == "ROACH"
+                    and bool(getattr(u, "is_burrowed", False))
+                )
+            )
+            surface_roaches = [
+                u
+                for u in own_army
+                if type_name(u) == "ROACH"
+                and not bool(getattr(u, "is_burrowed", False))
+            ]
+            home_raid_n = count_home_raid_enemies(enemy_combat, bases)
+            home_move_only = (
+                count_home_raid_roaches_move_only(surface_roaches, enemy_combat)
+                if home_raid_n > 0
+                else 0
+            )
+
+            struct_counts: Dict[str, int] = {}
+            extractors: List[Any] = []
+            for u in list(getattr(self, "structures", []) or []):
+                name = type_name(u)
+                if name in _TECH_STRUCTURES or name.endswith("WARREN") or name.endswith(
+                    "NEST"
+                ):
+                    struct_counts[name] = int(struct_counts.get(name, 0)) + 1
+                if name == "EXTRACTOR" and bool(getattr(u, "is_ready", True)):
+                    extractors.append(u)
+            gas_tags: Set[int] = {
+                int(e.tag) for e in extractors if getattr(e, "tag", None) is not None
+            }
+            # Include nearby geyser tags (SC2 order_target often points there).
+            for g in list(getattr(self, "vespene_geyser", None) or []):
+                gtag = getattr(g, "tag", None)
+                if gtag is None:
+                    continue
+                try:
+                    if any(float(g.distance_to(e)) <= 3.0 for e in extractors):
+                        gas_tags.add(int(gtag))
+                except (TypeError, ValueError):
+                    continue
+            gas_targets_now: Dict[int, int] = {}
+            on_gas_n = 0
+            on_mins_n = 0
+            for w in workers:
+                wtag = getattr(w, "tag", None)
+                gtarget = worker_gas_target_tag(w, gas_tags, extractors)
+                if gtarget is not None:
+                    on_gas_n += 1
+                    if wtag is not None:
+                        gas_targets_now[int(wtag)] = int(gtarget)
+                elif bool(getattr(w, "is_gathering", False)) or bool(
+                    getattr(w, "is_carrying_minerals", False)
+                ):
+                    on_mins_n += 1
+            switches = 0
+            for wtag, tgt in gas_targets_now.items():
+                prev = prev_gas_targets.get(wtag)
+                if prev is not None and int(prev) != int(tgt):
+                    switches += 1
+            prev_gas_targets.clear()
+            prev_gas_targets.update(gas_targets_now)
+
+            ols = [
+                u
+                for u in self.units
+                if type_name(u) in ("OVERLORD", "OVERSEER", "OVERSEERSIEGEMODE")
+            ]
+            ol_dists = []
+            for ol in ols:
+                pos = getattr(ol, "position", None)
+                if pos is None or enemy_main[0] is None:
+                    continue
+                d_ol = dist((float(pos.x), float(pos.y)), enemy_main[0])
+                if d_ol is not None:
+                    ol_dists.append(float(d_ol))
+            ol_min = min(ol_dists) if ol_dists else None
+
+            own_c = centroid_xy(own_army)
+            enemy_c = centroid_xy(enemy_combat)
+            local_enemy = units_near(enemy_combat, own_c, CONTACT_RADIUS)
+            # Local own near enemy blob (or own centroid if no enemy centroid).
+            ref = enemy_c if enemy_c is not None else own_c
+            local_own = units_near(own_army, ref, CONTACT_RADIUS)
+            near_st = count_near_structures(
+                own_army, enemy_structs, STRUCTURE_PROXIMITY
+            )
+            contact = contact_active(
+                len(own_army), len(local_enemy), min_own=MIN_OWN_ARMY
+            )
+            d_main = dist(own_c, enemy_main[0])
+
+            sample = Sample(
+                t=float(self.time),
+                loop=loop,
+                own_army_n=len(own_army),
+                enemy_combat_n=len(enemy_combat),
+                own_workers=len(workers),
+                own_bases=len(bases),
+                idle_workers=idle_w,
+                own_comp=composition(own_army),
+                enemy_comp=composition(enemy_combat),
+                own_hp=total_hp(own_army),
+                enemy_hp=total_hp(enemy_combat),
+                contact=contact,
+                local_own=len(local_own),
+                local_enemy=len(local_enemy),
+                near_structure_own=near_st,
+                own_cx=own_c[0] if own_c else None,
+                own_cy=own_c[1] if own_c else None,
+                enemy_cx=enemy_c[0] if enemy_c else None,
+                enemy_cy=enemy_c[1] if enemy_c else None,
+                dist_to_enemy_main=round(d_main, 1) if d_main is not None else None,
+                minerals=minerals,
+                vespene=vespene,
+                structures=struct_counts,
+                overlord_n=len(ols),
+                overlord_min_dist_enemy=round(ol_min, 1) if ol_min is not None else None,
+                extractors=len(extractors),
+                workers_on_gas=on_gas_n,
+                workers_on_minerals=on_mins_n,
+                unproductive_workers=unprod_w,
+                gas_target_switches=switches,
+                upgrades=upgrades,
+                burrowed_roaches=burrowed_roaches,
+                home_raid_enemies=home_raid_n,
+                home_raid_roaches_move_only=home_move_only,
+            )
+            samples.append(sample)
+
+            if loop % CURVE_EVERY_LOOPS == 0 or iteration == 0:
+                curve.append(
+                    {
+                        "t": round(sample.t, 1),
+                        "t_fmt": format_time(sample.t),
+                        "own_army": sample.own_army_n,
+                        "enemy_combat": sample.enemy_combat_n,
+                        "own_workers": sample.own_workers,
+                        "own_bases": sample.own_bases,
+                        "idle_workers": sample.idle_workers,
+                        "unproductive_workers": unprod_w,
+                        "workers_on_gas": on_gas_n,
+                        "workers_on_minerals": on_mins_n,
+                        "extractors": len(extractors),
+                        "minerals": minerals,
+                        "vespene": vespene,
+                        "structures": dict(struct_counts),
+                        "upgrades": list(upgrades),
+                        "burrowed_roaches": burrowed_roaches,
+                        "home_raid_enemies": home_raid_n,
+                        "home_raid_roaches_move_only": home_move_only,
+                        "contact": sample.contact,
+                        "dist_enemy_main": sample.dist_to_enemy_main,
+                        "ol_dist_enemy": sample.overlord_min_dist_enemy,
+                    }
+                )
+
+        async def on_end(self, game_result: Result) -> None:
+            end_result[0] = getattr(game_result, "name", str(game_result))
+
+    print(f"Analyzing {replay_path.name} (player_id={player_id}) …", flush=True)
+    asyncio.run(
+        _observe_replay(
+            replay_path,
+            CombatObserver(),
+            player_id=player_id,
+            observed_id=player_id,
+        )
+    )
+
+    engagements = build_engagements(samples)
+    return write_report(
+        replay_path=replay_path,
+        result=end_result[0],
+        samples=samples,
+        engagements=engagements,
+        curve=curve,
+        out_json=out_json,
+        out_md=out_md,
+        chat_events=chat_events,
+        teacher_player_id=player_id,
+    )
+
+
+def collect_replays(path: Path) -> List[Path]:
+    path = path.resolve()
+    if path.is_file():
+        return [path]
+    if path.is_dir():
+        return sorted(path.glob("*.SC2Replay"))
+    raise FileNotFoundError(f"Not found: {path}")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    p = argparse.ArgumentParser(description="Combat-focused Teacher replay analysis")
+    p.add_argument(
+        "path",
+        nargs="?",
+        default=str(DEFAULT_REPLAY_DIR),
+        help="Replay file or directory (default: replays/teacher_matrix)",
+    )
+    p.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help="Report output directory",
+    )
+    p.add_argument("--sc2path", default=os.environ.get("SC2PATH"))
+    p.add_argument(
+        "--observed-id",
+        type=int,
+        default=1,
+        help="Player id to observe (Teacher is player 1 in matrix replays)",
+    )
+    args = p.parse_args(argv)
+
+    try:
+        replays = collect_replays(Path(args.path))
+    except FileNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if not replays:
+        print(f"No .SC2Replay files under {args.path}", file=sys.stderr)
+        return 1
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    reports: List[Dict[str, Any]] = []
+    for rp in replays:
+        try:
+            reports.append(
+                analyze_replay_with_sc2(
+                    rp,
+                    out_dir,
+                    observed_id=int(args.observed_id),
+                    sc2path=args.sc2path,
+                )
+            )
+            print(f"  → {out_dir / (rp.stem + '.md')}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"FAILED {rp.name}: {exc}", file=sys.stderr)
+            reports.append(
+                {
+                    "replay_name": rp.name,
+                    "result": "Error",
+                    "engagement_count": 0,
+                    "engagements": [],
+                    "flags": ["error"],
+                    "error": str(exc),
+                }
+            )
+
+    write_index(reports, out_dir / "index.md")
+    print(f"Wrote {out_dir / 'index.md'}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

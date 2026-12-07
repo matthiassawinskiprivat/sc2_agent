@@ -100,6 +100,92 @@ When making changes to observations, actions, or config wiring, always consult t
 | Multi-unit beacon assignment (Level 3) | `src/level_3_bot.py`, `train/envs/level_3_env.py` |
 | Network architecture | `src/agent/models/unit_control_network.py` |
 | Universal curriculum | `config_universal/pipeline.yaml` |
+| Teacher economy / army invariants | `src/teacher/ECONOMY.md`, `src/teacher/ARMY.md` |
+| Teacher ling combat scenario matrix (regression source of truth) | `src/teacher/COMBAT_SCENARIOS.md` |
+| Teacher gas mining scenario matrix (regression source of truth) | `src/teacher/GAS_SCENARIOS.md` |
+| Teacher milestone pipelines | `src/teacher/milestones.py` |
+| Teacher strategies (YAML) | `src/teacher/strategies/*.yaml` |
+| Teacher replay combat analyzer (incl. chat intent) | `tools/analyze_teacher_replay.py` |
+
+---
+
+## Teacher bot — invariants vs strategy contracts
+
+The scripted **Teacher** (`src/teacher/`, matrix under `artifacts/teacher_matrix/`) is a separate Zerg bot from the RL curriculum. Detail: `src/teacher/ECONOMY.md`, `src/teacher/ARMY.md`, `src/teacher/COMBAT_SCENARIOS.md`, `src/teacher/GAS_SCENARIOS.md`, `src/teacher/milestones.py`, `src/teacher/strategies/*.yaml`.
+
+### Preserving behavior across chat sessions (mandatory)
+
+Cross-session chat memory and long prose in this file are **not** enough. Fixes keep getting undone because a new request adds a latch that silently contradicts an older one (classic: “kill more drones” vs “never fight Zealots”).
+
+**What sticks:** a **scenario row** (situation → must do / must not do) plus a **named pytest** that encodes it. That pair is the durable memory for future assistants.
+
+| Rule | Detail |
+|------|--------|
+| **Scenario matrix owns combat intent** | Ling dive / run-by / flood branches live in [`src/teacher/COMBAT_SCENARIOS.md`](src/teacher/COMBAT_SCENARIOS.md). |
+| **Scenario matrix owns gas mining** | Quota / fill / trim / pull-off / cargo-return live in [`src/teacher/GAS_SCENARIOS.md`](src/teacher/GAS_SCENARIOS.md) + `tests/test_teacher_gas_scenarios.py`. Economy phase prose stays in `ECONOMY.md` but **must not** contradict a G-row. |
+| **Resolve conflicts in the matrix first** | If the user asks for something that fights an existing row, update or replace that row **and** its test, then change code. Never stack two opposing latches (`own_in_enemy_main` + anti-Zealot peel, “never 4th while inside” + “fill despite stale assigned”, etc.). |
+| **Same change = docs + test + code** | Touching Teacher combat/eco/gas without updating the linked scenario/test is incomplete. |
+| **Do not “optimize away” a row from chat alone** | A single play report is a hypothesis; check which scenario IDs it maps to before rewriting planner flags. |
+| **AGENTS links, does not fork** | Keep strategy blurbs short here; point at `COMBAT_SCENARIOS.md` / `GAS_SCENARIOS.md` / `ARMY.md` so two docs cannot disagree. |
+
+User-stated combat intent (keep aligned with scenario **L1–L5** / **L9–L10**): on 1-base, dive to **distract** workers; when Zealot/Adept/Roaches appear, **leave** and run-by — do not stay and win army fights; tip scouts + off-path pack; no ramp poke into ranged. Expanded enemy → **full-pack** ling flood + lings-only eco is the exception (**L5**).
+
+### In-game chat is an analysis signal (extend it on purpose)
+
+[`tools/analyze_teacher_replay.py`](tools/analyze_teacher_replay.py) reads **in-game chat** from Teacher replays and builds an intent timeline (`chat` in the JSON/MD report). Combat status and strategy switches already go through `TeacherBot.chat_send` (`format_combat_status_chat`, `switch → …`).
+
+| Rule | Detail |
+|------|--------|
+| **Prefer chat over console for durable game intent** | Anything useful to diagnose a loss later (army mode, peel, dive, strategy switch, hard defense / crush / wall / timing wave / main cleared) goes through `TeacherBot._intent_chat` → `chat_send(..., team_only=True)`, **not** `logger.info`. Console keeps smoke/startup/debug only. |
+| **Keep lines parseable** | Follow the existing templates (`STRATEGY COMMAND at (x,y) … — reason`, `switch → name`). If you add a new message kind, extend `parse_teacher_chat` / `diagnose_chat` **in the same change** and add a unit test. |
+| **Debounce, do not spam** | Status lines should change when intent changes (existing ~2s debounce is fine). Flooding chat hurts readability and analysis. |
+| **Analyzer flags are first-class** | Chat-derived flags (`chat_redive_after_runby`, `chat_missing_during_fights`, …) belong next to engagement flags; update `diagnose_chat` when adding new intent patterns. |
+
+Future assistants: when fixing Teacher combat/eco bugs, ask “would a short chat line make this visible in the replay report?” — if yes, add it.
+
+### Cross-strategy invariants (all Teacher strategies)
+
+These apply whenever you touch Teacher economy, executor, or combat parking — not only one YAML.
+
+| Invariant | Detail |
+|-----------|--------|
+| **Never stall the BO on “ready”** | **Started** buildings / research count as progress (`pending` / `total` / `townhalls_started()`). Do not gate the next step on Hatch / Warren / Lair / upgrade *finishing*. Morph timers run in parallel with the rest of the BO. |
+| **No army on the mineral line** | Idle / home combat units park on the **main ramp** (`own_main_ramp_park_point`), never between Hatch and minerals. Detachment `hold_pos` must not override the ramp with `own_start`. |
+| **Milestone lookahead does not jump** | Economy lookahead is only the **immediate next** pipeline milestone. Never skip a still-relevant step by treating a later tech building as lookahead. |
+| **Gas quota 0 must clear workers** | When the planner sets `gas_workers=0`, the executor must pull gas drones off (**G5/G6** in [`GAS_SCENARIOS.md`](src/teacher/GAS_SCENARIOS.md): carriers return cargo first). Do not invent a competing occupancy rule in speed-mining. |
+| **Expand→saturate→warren phase lock** | [`src/teacher/bo_phase.py`](src/teacher/bo_phase.py) for `roach_transition` **and** `roach_contain` (`uses_expand_saturate_warren`): `PRE_EXPAND` → gas=0 + no warren/lair; `SATURATE` → drones to **`EXPAND_SATURATE_DRONES` (20)** (gas=0) before warren — not full 16/base; cap held through the Roach ball; **no 3rd Hatch** until `ARMY_TECH` (contain: after warren + 20 Roaches + Lair). Premature 3rd must not reopen a drone flood. `townhalls_started()` is **in-game** only (not speculative expand latches). |
+| **`max_extractors` is per strategy** | Executor honors `bot._max_extractors` from the active pipeline. Do not assume dual gas is always fine. |
+| **Mineral-bank dual gas** | General rule: minerals **> 500** unlocks another extractor (`bank_skew_allows_dual_gas`); expand→saturate rush eco also gets **+3** drones. Sticky once the 2nd is started. **PRE_EXPAND / SATURATE** still force gas=0 and a single geyser (G7). |
+| **Army planner owns modes** | Where enabled: YAML opens ATTACK/DEFEND gates; `army_planner` chooses mode/target/`engage_army`. Tip detachments do not fight the enemy army (isolated worker / shadow only). See `ARMY.md`. |
+
+When changing Teacher behavior: update `ECONOMY.md` / `ARMY.md` / `COMBAT_SCENARIOS.md` / `GAS_SCENARIOS.md` in the same change, add or adjust the **named** regression test for every scenario row you touch, prefer planner/milestone contracts over more YAML `when:` luck. Chat instructions that conflict with an existing scenario row must be resolved in the matching matrix first (`COMBAT_SCENARIOS.md` or `GAS_SCENARIOS.md`) — do not stack opposing latches in code. Gas edits: run `pytest tests/test_teacher_gas_scenarios.py -q` before considering the change done.
+
+### Strategy contract: `ling_rush` → `roach_transition`
+
+Specific to the mid-game switch after the ling timing (not global Teacher law). Pipeline in `milestones.py` / `roach_transition.yaml`:
+
+1. Pause at **~12 drones**, bank **300 minerals**, take the **natural** (0 gas while expanding).
+2. Saturate to **`EXPAND_SATURATE_DRONES` (20)** total (gas stays **0** for the whole saturate) — not full 16/base.
+3. **Roach Warren** (**150/0** on AI Arena / current LoTV), then open gas and mass **20 Roaches** (no Lair yet).
+4. **Lair + full mineral saturation** (16 minerals / base, gas seats kept) — `MINERAL_SATURATE` before upgrades. **Second gas** is not a fixed BO step: whenever minerals **> 500** after warren, take the 2nd extractor and **+3** drones.
+5. Research **Glial / Burrow / Tunneling Claws** while still training Roaches (upgrades win when affordable; Roaches spend slack).
+
+| Contract | Detail |
+|----------|--------|
+| **Early ling scout** | Dive the enemy **main** (`force_forward`) to distract workers; attack per-unit once a ling reaches them. If the **enemy expanded** (FE): **all** Lings flood the **natural** (no tip-2); **fight defenders first** then the expo (**L25**); when the FE is wiped **continue into main** (**L26**); **lings-only** compose (no drone rebuild); no roach/bane switch — scout counts townhall **instances** + latches (**L5**). On **1-base** Zealot/Adept/Roach ball **or ZvZ enemy Lings roughly as many as ours** (**L27**) **or Queen + nearby drones with &lt;12 own Lings** (**L29**): peel to run-by immediately (even mid mineral-line) — never stay to fight a defended main / equal ling army / under-manned Queen+drone ball. Spy enemy **Roach Warren** → **immediate** `roach_transition` (**L30**). Run-by: **2 tip** on **leave-path flanks** (ling sight of move-out, ≥30 from enemy main — never blend tip toward deep rest); **2 tip at enemy natural** (stay alive, scout); **rest** near main (≈28–55 out) **off leave path** (**L15/L16**); dive workers **only after they leave the enemy natural toward us** (**L17**); **Roaches never join run-by** — park on own main ramp when safe, **attack** if home/ramp is raided (**L18**); after **Glial+Burrow+Claws** drop run-by and **full-army push** (**L19**). Source of truth: [`COMBAT_SCENARIOS.md`](src/teacher/COMBAT_SCENARIOS.md). Latched peel **overrides** `home_under_attack` recall (L3). No dive through mid-corridor balls (L12). No per-frame `move` soft-lock at the natural (L11). Tip must not poke ranged ramp (L9). Tip vision of leave: **L14**. Switch eco (`roach_contain` / `roach_transition` / bane). Kernel keeps `ling_runby` until crushed or upgrades done. **Source of truth:** [`src/teacher/COMBAT_SCENARIOS.md`](src/teacher/COMBAT_SCENARIOS.md) + named tests. |
+| **Pre-expand drone pause** | Do not keep making drones past ~12 until the natural is started — bank for the Hatch. |
+| **Expand before warren** | No Roach Warren until the natural is *started* **and** drones hit **`EXPAND_SATURATE_DRONES` (20)**. Lookahead must not jump to warren off a 1-base or mid-saturate drone count. |
+| **Expand → minerals only** | Expand primary: **0 gas workers**. |
+| **Minerals before gas / warren** | `SATURATE` is minerals-only (gas=0) to **20** drones. Warren is **150/0**; opening gas drones start in `WARREN` for upcoming Roaches — never bank gas mid-saturate. Once warren is *started*, `SATURATE` is DONE and phase stays `ROACH_BALL` even if the morphing drone dips below 20 — fill **3** visible gas-cycle drones. Cap stays at 20 through the Roach ball. **Source of truth for all gas occupancy/trim/pull-off:** [`GAS_SCENARIOS.md`](src/teacher/GAS_SCENARIOS.md) (**G1–G12**). |
+| **Full mineral sat after Lair** | After the 20-Roach ball and Lair: `MINERAL_SATURATE` fills **16 minerals / base** (+ gas seats) before Glial/Burrow/Claws. Dual gas stays filled. |
+| **Second gas on mineral bank** | Minerals **> 500** → next extractor (+3 drones on rush eco). Sticky once latched / started; keep gas filled after warren (**G14**); no gas-bleed while minerals stranded. Expand/saturate still gas=0. |
+| **Stop ling production** | After the switch: no Zergling compose; larva waits for Roaches. |
+| **20 Roaches before Lair** | Lair waits for the 20-Roach ball; dual gas is mineral-banked, not Roach-count gated. |
+| **Attack after upgrades (L19/L20)** | Full-army push after **Glial + Burrow + Tunneling Claws** (transition ≥20 Roaches) or contain **≥40 Roaches** / supply-blocked ≥20. Gate beats tip-12 (**L20**); **latch** until Roaches &lt;8 so push↔tip-12 cannot flicker; combat all-ins the ball. Until then leftover lings may run-by; **Roaches stay home** (L18). Claws burrow-heal micro is **L21**. Raze **main before map mop** (**L22**); **known buildings before search** (**L24**); keep mopping every expo **including enemy main** (rebuilds), then inter-expansion gaps, restart until win — split into **2–3 search wings** when the army is large (**L23**). |
+| **Upgrades over army slack** | After Lair + full mineral sat: Glial → Burrow → Claws as primary when affordable; keep making Roaches on leftover resources. |
+| **Planner vs YAML** | While primary is `EXPAND`/`SATURATE`/`ROACH_BALL`, do not fall through to YAML lair. |
+
+`roach_contain` shares the same early expand → mineral saturate → warren phase lock (`uses_expand_saturate_warren`); the **3rd** waits until after warren + 20 Roaches + Lair/`ARMY_TECH`, then masses toward 60 Roaches. Other strategies (`ling_rush` opening, `bane_transition`, …) keep their own contracts.
 
 ---
 
