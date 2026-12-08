@@ -104,6 +104,35 @@ def test_parse_army_crushed_and_timing_wave_chat():
     assert wave["peak_ready"] == 8
 
 
+def test_parse_no_placement_and_no_builder_chat():
+    nest = parse_teacher_chat("no placement → BANELINGNEST")
+    assert nest is not None
+    assert nest["kind"] == "build_fail"
+    assert nest["fail"] == "placement"
+    assert nest["structure"] == "BANELINGNEST"
+    assert nest["reason_key"] == "no_placement_banelingnest"
+
+    warren = parse_teacher_chat("no builder → ROACHWARREN")
+    assert warren is not None
+    assert warren["kind"] == "build_fail"
+    assert warren["fail"] == "builder"
+    assert warren["structure"] == "ROACHWARREN"
+
+
+def test_chat_nest_placement_fail_flag():
+    events = [
+        ChatEvent(
+            t=150.0,
+            loop=3000,
+            player_id=1,
+            message="no placement → BANELINGNEST",
+        ),
+    ]
+    summary = summarize_chat(events)
+    flags = diagnose_chat(summary, samples=[], engagements=[])
+    assert "chat_nest_placement_fail" in flags
+
+
 def test_summarize_chat_transitions_and_redive_flag():
     events = [
         ChatEvent(

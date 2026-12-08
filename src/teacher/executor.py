@@ -40,12 +40,34 @@ _MAX_GAS_WORKERS = 24
 # 1000 was too late — Roach mid-game idled past 1k gas on minerals-starved mains.
 _GAS_BLEED_START = 500
 _GAS_BLEED_STOP = 200
-# Spawning pool sits between hatch and gas, then nudged off the mineral path.
-_POOL_ALONG_GAS_DIST = 5.5
-_POOL_AWAY_FROM_MINERALS = 3.0
-# Post-pool tech: ring around the hatch, clear of minerals / gas corridor.
+# Pool / tech: ring around the hatch, clear of mineral AND gas drone paths.
+# (Older "pool between hatch and gas" placement choked gas income.)
+_POOL_PERIMETER_RADIUS = 6.0
 _PERIMETER_RADIUS = 8.0
 _PERIMETER_MIN_HATCH_DIST = 5.5
+# Half-width of hatch↔mineral / hatch↔gas corridors buildings must not occupy.
+# 3×3 footprints (~1.5 radius) plus drone pathing — keep income lines open.
+_MINERAL_PATH_CLEARANCE = 3.0
+_GAS_PATH_CLEARANCE = 3.0
+# Pool-ring offsets for nest/warren/echamber (creep). Filtered by worker paths.
+_NEST_WARREN_POOL_OFFSETS: Tuple[Tuple[int, int], ...] = (
+    (4, 0),
+    (-4, 0),
+    (0, 4),
+    (0, -4),
+    (4, 4),
+    (4, -4),
+    (-4, 4),
+    (-4, -4),
+    (5, 2),
+    (-5, 2),
+    (2, 5),
+    (2, -5),
+    (6, 0),
+    (-6, 0),
+    (0, 6),
+    (0, -6),
+)
 # Retry if a build order never produced a pending structure (cancelled).
 # 32 (~1.4s) was too short — nest drones still walking lost the lock, a second
 # order thrashed, and BANELINGNEST never finished (iter21–22: 2k gas, 0 nest).
@@ -72,6 +94,37 @@ _ONCE_STRUCTURES: Set[UnitTypeId] = {
     UnitTypeId.NYDUSNETWORK,
     UnitTypeId.LURKERDENMP,
 }
+
+# Move/attack baseline — anything else on a Zergling with a ready nest is morph.
+_BASIC_ABILITY_IDS: Set[int] = {0, 1, 4, 16, 17, 18, 23}
+# ~20s Baneling morph @ Faster (22.4 loops/s).
+_BANELING_MORPH_LATCH_LOOPS = 448
+_BANELING_MORPH_ABILITY_FALLBACKS: Set[int] = {
+    int(AbilityId.MORPHTOBANELING_BANELING.value),
+    int(AbilityId.MORPHZERGLINGTOBANELING_BANELING.value),
+}
+
+
+class _RawAbilityId:
+    """Duck-typed AbilityId so UnitCommand can carry live patch ids (e.g. 4119)."""
+
+    __slots__ = ("value", "name")
+
+    def __init__(self, value: int, name: str = "MORPH_BANELING") -> None:
+        self.value = int(value)
+        self.name = str(name)
+
+    def __hash__(self) -> int:
+        return hash(self.value)
+
+    def __eq__(self, other: object) -> bool:
+        try:
+            return int(getattr(other, "value", other)) == self.value
+        except (TypeError, ValueError):
+            return False
+
+    def __repr__(self) -> str:
+        return f"RawAbilityId({self.value})"
 
 
 class TeacherExecutor:
@@ -113,6 +166,11 @@ class TeacherExecutor:
         self._last_placement_try_loop: Dict[str, int] = {}
         # Gas bank bleed: quota forced to 0 while vespene is huge.
         self._gas_bleed_active: bool = False
+        # Baneling morph: live SC2 ability ids drift from burnysc2 enums
+        # (Power replay: available raw 4119, enum MORPHTOBANELING=4121 stale).
+        self._baneling_morph_ability_id: Optional[int] = None
+        # tag -> game_loop when combat may order the ling again (~morph time).
+        self._baneling_morph_until: Dict[int, int] = {}
 
     # Arrive / abort thresholds for the natural peek (game loops @ Faster ≈ 22.4/s).
     _NATURAL_PEEK_ARRIVE_DIST = 5.5
@@ -377,6 +435,20 @@ class TeacherExecutor:
         pool = idle or candidates
         return min(pool, key=lambda w: w.distance_to(near))
 
+    async def _intent_warn(self, bot: Any, message: str) -> None:
+        """Log a tech stall and mirror it to Teacher intent chat for analysis."""
+        msg = str(message or "").strip()
+        if not msg:
+            return
+        logger.warning(msg)
+        chat = getattr(bot, "_intent_chat", None)
+        if not callable(chat):
+            return
+        try:
+            await chat(msg)
+        except Exception as exc:
+            logger.debug(f"intent warn chat failed: {exc}")
+
     async def _build(self, bot: Any, structure_type: UnitTypeId) -> None:
         if structure_type == UnitTypeId.EXTRACTOR:
             await self._build_extractor(bot)
@@ -427,6 +499,17 @@ class TeacherExecutor:
                     return
             except Exception:
                 pass
+        # After a failed nest/warren place, wait ~1s before probing again.
+        if structure_type in (
+            UnitTypeId.BANELINGNEST,
+            UnitTypeId.ROACHWARREN,
+        ):
+            loop = self._game_loop(bot)
+            last_try = int(
+                self._last_placement_try_loop.get(structure_type.name, -9999)
+            )
+            if loop - last_try < 24:
+                return
         hatch = bot.townhalls.first.position if bot.townhalls else bot.start_location
         if not isinstance(hatch, Point2):
             hatch = Point2((float(hatch.x), float(hatch.y)))
@@ -434,32 +517,53 @@ class TeacherExecutor:
         near = self._placement_near_point(bot, hatch, structure_type)
         if not isinstance(near, Point2):
             near = Point2((float(near.x), float(near.y)))
+        minerals = _local_minerals(bot, hatch)
+        gas = self._home_gas_target(bot, hatch)
 
         pos = None
-        # Pool keeps the proven hatch/gas-corridor find_placement path.
-        # Nest/warren: ring around the pool on creep (find_placement alone
-        # returned None on crowded mains — iter23–26).
+        # Nest/warren: perimeter first, then creep ring around the pool.
+        # All hatch-local buildings reject mineral AND gas worker corridors.
         if structure_type in (
             UnitTypeId.BANELINGNEST,
             UnitTypeId.ROACHWARREN,
             UnitTypeId.EVOLUTIONCHAMBER,
         ):
-            pos = await self._find_nest_warren_placement(bot, structure_type)
+            pos = await self._find_nest_warren_placement(
+                bot,
+                structure_type,
+                hatch=hatch,
+                near=near,
+                minerals=minerals,
+                gas=gas,
+            )
         else:
             for anchor in (near, hatch):
-                try:
-                    pos = await bot.find_placement(
-                        structure_type,
-                        near=anchor,
-                        placement_step=1,
-                        max_distance=20,
-                        random_alternative=False,
-                    )
-                except Exception as exc:
-                    logger.debug(
-                        f"find_placement failed for {structure_type} near {anchor}: {exc}"
-                    )
-                    pos = None
+                for attempt in range(3):
+                    try:
+                        pos = await bot.find_placement(
+                            structure_type,
+                            near=anchor,
+                            placement_step=1,
+                            max_distance=20,
+                            random_alternative=attempt > 0,
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            f"find_placement failed for {structure_type} "
+                            f"near {anchor}: {exc}"
+                        )
+                        pos = None
+                    if pos is not None and blocks_base_worker_paths(
+                        pos, hatch=hatch, minerals=minerals, gas=gas
+                    ):
+                        logger.debug(
+                            f"Reject {structure_type.name} at {pos} — "
+                            "blocks mineral/gas worker path"
+                        )
+                        pos = None
+                        continue
+                    if pos is not None:
+                        break
                 if pos is not None:
                     break
         if pos is None:
@@ -467,15 +571,18 @@ class TeacherExecutor:
                 UnitTypeId.BANELINGNEST,
                 UnitTypeId.ROACHWARREN,
             ):
-                # Back off via once-build lock so HAVE sees pending and other
-                # macro (army/drones) can run — otherwise nest monopolizes the
-                # slot every frame while can_place fails (iter28: 30min games).
+                # Throttle placement probes — do NOT set `_build_issued_at`.
+                # A fake once-lock closed the HAVE gap via pending_builds while
+                # no drone was walking, so nest/warren never retried and army
+                # spent the bank (iter29–30).
                 loop = self._game_loop(bot)
-                self._build_issued_at[structure_type.name] = loop
+                self._last_placement_try_loop[structure_type.name] = loop
                 last = self._last_placement_warn_loop
                 if loop - int(last.get(structure_type.name, -9999)) >= 224:
-                    logger.warning(f"No placement for {structure_type.name}")
                     last[structure_type.name] = loop
+                    await self._intent_warn(
+                        bot, f"no placement → {structure_type.name}"
+                    )
             else:
                 logger.debug(f"No placement for {structure_type}")
             return
@@ -487,7 +594,14 @@ class TeacherExecutor:
                 UnitTypeId.BANELINGNEST,
                 UnitTypeId.ROACHWARREN,
             ):
-                logger.warning(f"No builder for {structure_type.name}")
+                loop = self._game_loop(bot)
+                warn_key = f"builder:{structure_type.name}"
+                last = self._last_placement_warn_loop
+                if loop - int(last.get(warn_key, -9999)) >= 224:
+                    last[warn_key] = loop
+                    await self._intent_warn(
+                        bot, f"no builder → {structure_type.name}"
+                    )
             return
         self._do(bot, worker.build(structure_type, pos))
         self._protected_worker_tags.add(int(worker.tag))
@@ -498,8 +612,19 @@ class TeacherExecutor:
         self,
         bot: Any,
         structure_type: UnitTypeId,
+        *,
+        hatch: Point2,
+        near: Point2,
+        minerals: Sequence[Any],
+        gas: Any = None,
     ) -> Optional[Point2]:
-        """Place Baneling Nest / Roach Warren on creep next to the pool."""
+        """
+        Place Baneling Nest / Roach Warren / Evo Chamber off income paths.
+
+        Prefer the hatch perimeter (already scored away from minerals / gas),
+        then a creep ring around the pool. Every candidate is rejected if it
+        sits on the hatch↔mineral or hatch↔gas drone corridor.
+        """
         pool_pos: Optional[Point2] = None
         try:
             pools = bot.structures(UnitTypeId.SPAWNINGPOOL)
@@ -513,40 +638,59 @@ class TeacherExecutor:
         if pool_pos is None:
             return None
 
-        # Nest/warren are 3×3 — keep clear of the 3×3 pool footprint.
+        def _ok(cand: Point2) -> bool:
+            return not blocks_base_worker_paths(
+                cand, hatch=hatch, minerals=minerals, gas=gas
+            )
+
+        candidates: List[Point2] = []
+        # 1) Perimeter anchor + small ring (off mineral/gas paths).
+        candidates.append(near)
+        for dx, dy in (
+            (2, 0),
+            (-2, 0),
+            (0, 2),
+            (0, -2),
+            (3, 3),
+            (3, -3),
+            (-3, 3),
+            (-3, -3),
+        ):
+            candidates.append(
+                Point2((float(near.x) + dx, float(near.y) + dy))
+            )
+        # 2) Pool creep ring — nest/warren need creep; filter mineral corridor.
+        for dx, dy in _NEST_WARREN_POOL_OFFSETS:
+            candidates.append(
+                Point2((float(pool_pos.x) + dx, float(pool_pos.y) + dy))
+            )
+
         can_one = getattr(bot, "can_place_single", None)
         if callable(can_one):
-            for dx, dy in (
-                (4, 0),
-                (-4, 0),
-                (0, 4),
-                (0, -4),
-                (4, 4),
-                (4, -4),
-                (-4, 4),
-                (-4, -4),
-                (5, 2),
-                (-5, 2),
-                (2, 5),
-                (2, -5),
-            ):
-                cand = Point2((float(pool_pos.x) + dx, float(pool_pos.y) + dy))
+            for cand in candidates:
+                if not _ok(cand):
+                    continue
                 try:
                     if await can_one(structure_type, cand):
                         return cand
                 except Exception:
                     continue
 
-        try:
-            return await bot.find_placement(
-                structure_type,
-                near=pool_pos,
-                placement_step=2,
-                max_distance=14,
-                random_alternative=True,
-            )
-        except Exception:
-            return None
+        for anchor in (near, pool_pos):
+            for attempt in range(3):
+                try:
+                    pos = await bot.find_placement(
+                        structure_type,
+                        near=anchor,
+                        placement_step=2,
+                        max_distance=14,
+                        random_alternative=True,
+                    )
+                except Exception:
+                    pos = None
+                if pos is not None and _ok(pos):
+                    return pos
+        return None
 
     async def _morph_lair(self, bot: Any) -> None:
         """Morph a ready Hatchery into a Lair (needed for Glial / Roach speed)."""
@@ -770,8 +914,6 @@ class TeacherExecutor:
                 hatch=hatch,
                 gas=gas,
                 minerals=minerals,
-                along_gas_dist=_POOL_ALONG_GAS_DIST,
-                away_from_minerals=_POOL_AWAY_FROM_MINERALS,
             )
         # Later tech: ring around the hatch, clear of drone paths.
         existing = _iter_structures(bot)
@@ -1296,6 +1438,7 @@ class TeacherExecutor:
 
     async def _maybe_morph_banelings(self, bot: Any) -> None:
         """Spend gas on Banelings whenever the nest is ready (non-macro)."""
+        self._sync_baneling_morph_latches(bot)
         try:
             nests = bot.structures(UnitTypeId.BANELINGNEST)
             ready = getattr(nests, "ready", nests)
@@ -1335,35 +1478,119 @@ class TeacherExecutor:
             for tag in tags:
                 received.discard(tag)
 
-    def _issue_baneling_morph(self, bot: Any, ling: Any) -> bool:
-        """Issue MORPHTOBANELING (4121) without Unit.__call__ game_data lookup.
+    def _sync_baneling_morph_latches(self, bot: Any) -> None:
+        """Drop expired morph latches; push live tags to combat for skip."""
+        loop = self._game_loop(bot)
+        live_tags: Set[int] = set()
+        units = getattr(bot, "units", None)
+        if units is not None:
+            try:
+                for u in list(units):
+                    try:
+                        live_tags.add(int(u.tag))
+                    except (TypeError, ValueError):
+                        continue
+            except TypeError:
+                pass
+        for tag in list(self._baneling_morph_until):
+            if tag not in live_tags:
+                self._baneling_morph_until.pop(tag, None)
+                continue
+            if loop >= int(self._baneling_morph_until[tag]):
+                self._baneling_morph_until.pop(tag, None)
+        # Combat skips these until cocoon finishes / timeout.
+        try:
+            self.combat.baneling_morph_tags = set(self._baneling_morph_until)
+        except Exception:
+            pass
 
-        ``ling(AbilityId)`` indexes ``game_data.abilities[4121]`` when
-        ``unit_command_uses_self_do`` is False; live data often omits that id
-        → KeyError → silent ``except: break`` → nest + 2k gas, zero Banelings.
-        ``UnitCommand`` + ``bot.do`` (no subtract_cost) appends the raw order.
+    async def _resolve_baneling_morph_ability_id(
+        self, bot: Any, sample_ling: Any
+    ) -> int:
+        """Live patch ability id for Zergling → Baneling morph.
+
+        burnysc2 enums lag SC2 patches: ``MORPHTOBANELING_BANELING`` is 4121
+        in the package, but a ready nest exposes raw id **4119** on lings
+        (Power 2026-12-07 replay). Issuing 4121 is silently rejected → nest
+        + fat gas bank + zero Banelings. Prefer the query id, then game_data
+        creation ability, then enum fallbacks.
         """
-        morph_ability = AbilityId.MORPHTOBANELING_BANELING
+        if self._baneling_morph_ability_id is not None:
+            return int(self._baneling_morph_ability_id)
+
+        basic = _BASIC_ABILITY_IDS
+        client = getattr(bot, "client", None)
+        if client is not None and sample_ling is not None:
+            try:
+                from s2clientprotocol import query_pb2 as query_pb
+
+                result = await client._execute(
+                    query=query_pb.RequestQuery(
+                        abilities=(
+                            query_pb.RequestQueryAvailableAbilities(
+                                unit_tag=int(sample_ling.tag)
+                            ),
+                        ),
+                        ignore_resource_requirements=True,
+                    )
+                )
+                for block in result.query.abilities:
+                    for ab in block.abilities:
+                        aid = int(ab.ability_id)
+                        if aid not in basic:
+                            self._baneling_morph_ability_id = aid
+                            return aid
+            except Exception as exc:
+                logger.debug(f"baneling morph ability query failed: {exc}")
+
+        try:
+            ut = bot.game_data.units[UnitTypeId.BANELING.value]
+            raw = int(getattr(ut._proto, "ability_id", 0) or 0)
+            if raw > 0:
+                self._baneling_morph_ability_id = raw
+                return raw
+        except Exception:
+            pass
+
+        # Enum fallbacks (stale on current ladder / AI Arena builds).
+        for ab in (
+            AbilityId.MORPHTOBANELING_BANELING,
+            AbilityId.MORPHZERGLINGTOBANELING_BANELING,
+        ):
+            try:
+                return int(ab.value)
+            except Exception:
+                continue
+        return 4121
+
+    def _issue_baneling_morph(
+        self, bot: Any, ling: Any, ability_id: int
+    ) -> bool:
+        """Issue Baneling morph with a patch-accurate raw ability id.
+
+        ``UnitCommand`` asserts ``ability in AbilityId``; unknown live ids
+        (4119) map to ``NULL_NULL`` via ``AbilityId._missing_``. Build the
+        command without ``__init__`` and duck-type ``.value`` for
+        ``combine_actions``.
+        """
         do = getattr(bot, "do", None)
         if do is None:
             return False
-        cmd: Any = None
-        # Real python-sc2 Unit — bypass game_data KeyError path.
-        if type(ling).__name__ == "Unit":
-            try:
-                cmd = UnitCommand(morph_ability, ling)
-            except Exception:
-                cmd = None
-        if cmd is None:
-            try:
-                cmd = ling(morph_ability)
-            except Exception:
-                return False
+        cmd = object.__new__(UnitCommand)
+        cmd.ability = _RawAbilityId(int(ability_id))
+        cmd.unit = ling
+        cmd.target = None
+        cmd.queue = False
         try:
-            # subtract_cost=False: calculate_ability_cost also keys abilities[4121].
             result = do(cmd)
         except Exception:
-            return False
+            # Last resort: enum 4121 / 80 for older data builds.
+            try:
+                result = do(
+                    UnitCommand(AbilityId.MORPHTOBANELING_BANELING, ling)
+                )
+            except Exception:
+                return False
         return result is not False
 
     async def _morph_banelings(self, bot: Any, count: int = 1) -> None:
@@ -1391,13 +1618,17 @@ class TeacherExecutor:
         # Leave a thin ling screen; never morph the last few. With a fat gas
         # bank after crush, reserve 2 so morph can start (iter31: 0 Banelings).
         reserve = 2 if vespene >= 100 else 4
-        available = lings[:-reserve] if len(lings) > reserve else []
+        latched = set(self._baneling_morph_until)
+        available = [
+            ling
+            for ling in (lings[:-reserve] if len(lings) > reserve else [])
+            if int(getattr(ling, "tag", -1)) not in latched
+        ]
         if not available:
             return
-        # MORPHTOBANELING_BANELING (4121) is the real ability. The older alias
-        # MORPHZERGLINGTOBANELING_BANELING maps to 80 in burnysc2 and silently
-        # no-ops — we used to try it first, set issued=True, and never morph
-        # (iter16–17: nest + 500g bank, zero Banelings).
+        ability_id = await self._resolve_baneling_morph_ability_id(
+            bot, available[0]
+        )
         to_morph = []
         for ling in available:
             if len(to_morph) >= n:
@@ -1417,17 +1648,34 @@ class TeacherExecutor:
                 continue
         self._strip_pending_actions_for_tags(bot, morph_tags)
         issued = 0
+        loop = self._game_loop(bot)
         for ling in to_morph:
-            if self._issue_baneling_morph(bot, ling):
+            if self._issue_baneling_morph(bot, ling, ability_id):
                 issued += 1
+                try:
+                    tag = int(ling.tag)
+                except (TypeError, ValueError):
+                    continue
+                # Baneling morph ~20s game time; keep combat off the body.
+                self._baneling_morph_until[tag] = loop + _BANELING_MORPH_LATCH_LOOPS
             else:
-                # Refund local bank tracking for a failed issue so next frame
-                # retries with correct affordability (bot minerals unchanged).
                 pass
+        try:
+            self.combat.baneling_morph_tags = set(self._baneling_morph_until)
+            ids = set(getattr(self.combat, "baneling_morph_ability_ids", set()) or set())
+            ids.add(int(ability_id))
+            ids.update(_BANELING_MORPH_ABILITY_FALLBACKS)
+            self.combat.baneling_morph_ability_ids = ids
+        except Exception:
+            pass
         if issued == 0 and to_morph:
+            # Force re-resolve next frame (cached id may be wrong).
+            self._baneling_morph_ability_id = None
             logger.warning(
-                "Baneling morph issued 0/{} (nest up, bank ok) — check ability path",
+                "Baneling morph issued 0/{} (nest up, bank ok, ability_id={}) "
+                "— check live ability path",
                 len(to_morph),
+                ability_id,
             )
 
     async def _inject(self, bot: Any) -> None:
@@ -1776,6 +2024,124 @@ def _dist_point_to_segment(p: Point2, a: Point2, b: Point2) -> float:
     t = max(0.0, min(1.0, (apx * abx + apy * aby) / denom))
     proj = Point2((a.x + t * abx, a.y + t * aby))
     return float(p.distance_to(proj))
+
+
+def _mineral_centroid(minerals: Sequence[Any]) -> Optional[Point2]:
+    pts = [p for p in (_pos(m) for m in minerals) if p is not None]
+    if not pts:
+        return None
+    return Point2(
+        (
+            sum(p.x for p in pts) / len(pts),
+            sum(p.y for p in pts) / len(pts),
+        )
+    )
+
+
+def _blocks_hatch_resource_corridor(
+    pos_p: Point2,
+    hatch_p: Point2,
+    resource_p: Point2,
+    *,
+    clearance: float,
+    extra_near: Sequence[Point2] = (),
+) -> bool:
+    """True if ``pos_p`` sits on the hatch→resource drone corridor."""
+    if hatch_p.distance_to(resource_p) <= 1e-3:
+        return False
+    abx = resource_p.x - hatch_p.x
+    aby = resource_p.y - hatch_p.y
+    denom = abx * abx + aby * aby
+    t = ((pos_p.x - hatch_p.x) * abx + (pos_p.y - hatch_p.y) * aby) / denom
+    # Between hatch and resource (not behind hatch, not deep past it).
+    if 0.08 <= t <= 1.05:
+        if _dist_point_to_segment(pos_p, hatch_p, resource_p) <= clearance:
+            return True
+    for ep in extra_near:
+        if float(pos_p.distance_to(ep)) < clearance:
+            return True
+    return False
+
+
+def blocks_mineral_worker_path(
+    pos: Any,
+    *,
+    hatch: Any,
+    minerals: Sequence[Any],
+    clearance: float = _MINERAL_PATH_CLEARANCE,
+) -> bool:
+    """
+    True if a structure at ``pos`` would sit on the hatch↔mineral drone path.
+
+    Buildings between the Hatchery and the mineral line choke income. Pool /
+    nest / warren / evo placement must reject these cells. Extractors (on
+    geysers) and Hatchery expands use other code paths.
+    """
+    pos_p = _pos(pos)
+    hatch_p = _pos(hatch)
+    if pos_p is None or hatch_p is None:
+        return False
+    mineral_pts = [p for p in (_pos(m) for m in minerals) if p is not None]
+    if not mineral_pts:
+        return False
+    mineral_c = _mineral_centroid(mineral_pts)
+    if mineral_c is None:
+        return False
+    return _blocks_hatch_resource_corridor(
+        pos_p,
+        hatch_p,
+        mineral_c,
+        clearance=clearance,
+        extra_near=mineral_pts,
+    )
+
+
+def blocks_gas_worker_path(
+    pos: Any,
+    *,
+    hatch: Any,
+    gas: Any,
+    clearance: float = _GAS_PATH_CLEARANCE,
+) -> bool:
+    """
+    True if a structure at ``pos`` would sit on the hatch↔geyser drone path.
+
+    Same income rule as minerals: never wall the gas corridor with pool /
+    nest / warren / evo. Extractors themselves sit on the geyser (other path).
+    """
+    pos_p = _pos(pos)
+    hatch_p = _pos(hatch)
+    gas_p = _pos(gas)
+    if pos_p is None or hatch_p is None or gas_p is None:
+        return False
+    return _blocks_hatch_resource_corridor(
+        pos_p,
+        hatch_p,
+        gas_p,
+        clearance=clearance,
+        extra_near=(gas_p,),
+    )
+
+
+def blocks_base_worker_paths(
+    pos: Any,
+    *,
+    hatch: Any,
+    minerals: Sequence[Any] = (),
+    gas: Any = None,
+    mineral_clearance: float = _MINERAL_PATH_CLEARANCE,
+    gas_clearance: float = _GAS_PATH_CLEARANCE,
+) -> bool:
+    """True if ``pos`` blocks the mineral line and/or the gas corridor."""
+    if blocks_mineral_worker_path(
+        pos, hatch=hatch, minerals=minerals, clearance=mineral_clearance
+    ):
+        return True
+    if gas is not None and blocks_gas_worker_path(
+        pos, hatch=hatch, gas=gas, clearance=gas_clearance
+    ):
+        return True
+    return False
 
 
 def _base_entrance_point(bot: Any, hatch: Point2) -> Point2:
@@ -2163,33 +2529,27 @@ def spawning_pool_anchor(
     hatch: Any,
     gas: Any = None,
     minerals: Sequence[Any] = (),
-    along_gas_dist: float = _POOL_ALONG_GAS_DIST,
-    away_from_minerals: float = _POOL_AWAY_FROM_MINERALS,
+    radius: float = _POOL_PERIMETER_RADIUS,
+    samples: int = 16,
+    # Legacy kwargs kept so old call sites / tests do not break on rename.
+    along_gas_dist: float = 0.0,  # unused — pool no longer sits on gas path
+    away_from_minerals: float = 0.0,  # unused — handled by corridor reject
 ) -> Point2:
     """
-    Ideal pool spot: between hatch and gas, nudged off the mineral path.
+    Ideal pool spot: near the hatch, clear of mineral AND gas drone paths.
 
-    Falls back to a point near the hatch if gas is unknown.
+    Must not sit between Hatch↔minerals or Hatch↔geyser (both choke income).
     """
-    hatch_p = _pos(hatch)
-    assert hatch_p is not None
-    gas_p = _pos(gas)
-
-    if gas_p is not None and hatch_p.distance_to(gas_p) > 1e-3:
-        dist = min(along_gas_dist, hatch_p.distance_to(gas_p) * 0.55)
-        anchor = hatch_p.towards(gas_p, dist)
-    else:
-        anchor = hatch_p
-
-    mineral_pts = [p for p in (_pos(m) for m in minerals) if p is not None]
-    if mineral_pts and away_from_minerals:
-        mx = sum(p.x for p in mineral_pts) / len(mineral_pts)
-        my = sum(p.y for p in mineral_pts) / len(mineral_pts)
-        mineral_c = Point2((mx, my))
-        if mineral_c.distance_to(anchor) > 1e-3:
-            # Negative distance = step away from the mineral line.
-            anchor = anchor.towards(mineral_c, -away_from_minerals)
-    return anchor
+    del along_gas_dist, away_from_minerals
+    return perimeter_building_anchor(
+        hatch=hatch,
+        gas=gas,
+        minerals=minerals,
+        existing=(),
+        radius=radius,
+        samples=samples,
+        min_hatch_dist=min(radius, _PERIMETER_MIN_HATCH_DIST),
+    )
 
 
 def perimeter_building_anchor(
@@ -2200,37 +2560,40 @@ def perimeter_building_anchor(
     existing: Sequence[Any] = (),
     radius: float = _PERIMETER_RADIUS,
     samples: int = 16,
+    min_hatch_dist: float = _PERIMETER_MIN_HATCH_DIST,
 ) -> Point2:
     """
-    Ideal spot for post-pool tech: around the hatch, off mineral/gas drone paths.
+    Ideal spot for hatch-local tech: around the hatch, off mineral/gas paths.
     """
     hatch_p = _pos(hatch)
     assert hatch_p is not None
     gas_p = _pos(gas)
     mineral_pts = [p for p in (_pos(m) for m in minerals) if p is not None]
-    mineral_c = None
-    if mineral_pts:
-        mineral_c = Point2(
-            (
-                sum(p.x for p in mineral_pts) / len(mineral_pts),
-                sum(p.y for p in mineral_pts) / len(mineral_pts),
-            )
-        )
+    mineral_c = _mineral_centroid(mineral_pts)
     existing_pts = [p for p in (_pos(e) for e in existing) if p is not None]
 
     best_score = float("-inf")
     best = hatch_p.offset((radius, 0.0)) if hasattr(hatch_p, "offset") else Point2(
         (hatch_p.x + radius, hatch_p.y)
     )
+    found_clear = False
 
     for i in range(samples):
         ang = (2.0 * math.pi * i) / samples
         cand = Point2(
             (hatch_p.x + radius * math.cos(ang), hatch_p.y + radius * math.sin(ang))
         )
-        if cand.distance_to(hatch_p) < _PERIMETER_MIN_HATCH_DIST:
+        if cand.distance_to(hatch_p) < min_hatch_dist:
+            continue
+        # Hard-reject income corridors when possible.
+        blocked = blocks_base_worker_paths(
+            cand, hatch=hatch_p, minerals=minerals, gas=gas
+        )
+        if blocked and found_clear:
             continue
         score = 0.0
+        if blocked:
+            score -= 100.0
         if mineral_c is not None:
             score += cand.distance_to(mineral_c)
             # Extra penalty if on the mineral side of the hatch.
@@ -2238,13 +2601,17 @@ def perimeter_building_anchor(
                 score -= 8.0
         if gas_p is not None:
             score += 2.0 * _dist_point_to_segment(cand, hatch_p, gas_p)
+            if cand.distance_to(gas_p) < hatch_p.distance_to(gas_p):
+                score -= 8.0
         for ep in existing_pts:
             d = cand.distance_to(ep)
             if d < 3.0:
                 score -= 15.0
             else:
                 score += min(d, 8.0) * 0.25
-        if score > best_score:
+        if (not blocked and not found_clear) or score > best_score:
             best_score = score
             best = cand
+            if not blocked:
+                found_clear = True
     return best

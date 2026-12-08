@@ -43,15 +43,19 @@ enemy army.
         spend minerals on **own expand + Queens**. No roach/bane switch; do
         not tip-peel into passivity. Scout must count townhall **instances**
         (and latch / natural TH) — not unique type names.
-     2. **1-base, no Zealot/Adept/Roach ball yet:** dive the main for workers
-        (`force_forward`, `engage_army=False`) to **distract mining**. Abort
-        when Zealot/Adept are already on the pack (preserve run-by bodies).
-        Combat attacks **per unit**
-        as soon as a ling reaches workers — do not wait for pack centroid.
+     2. **1-base, no Zealot/Adept/Roach ball yet:** pool **≥6** Lings (more if
+        enemy combat is visible — L32), then dive the main for workers
+        (`force_forward`, `engage_army=False`) to **distract mining**.
+        **Banelings dive with the pack** (not ramp-parked while 2 Lings
+        trickle). Abort when Zealot/Adept are already on the pack (preserve
+        run-by bodies). Once committed, combat attacks **per unit** as soon
+        as a ling reaches workers — do not wait for pack centroid.
         ZvZ: if enemy Lings are in the fight, **kill them before drones**
-        (L28). A **Queen with drones nearby** needs ~**12** Lings — with
-        fewer, peel to run-by (L29). Spying an enemy **Roach Warren**
-        switches to `roach_transition` immediately (L30).
+        (L28). Vs Terran (etc.): if Marines/bio are in the fight, **kill
+        them before SCVs** — do not retarget workers mid-trade (L31).
+        A **Queen with drones nearby** needs ~**12** Lings — with fewer,
+        peel to run-by (L29). Spying an enemy **Roach Warren** switches
+        to `roach_transition` immediately (L30).
      3. **1-base + Zealot/Adept/Roaches / ZvZ ling parity / Queen+drones
         with &lt;12 Lings (hard defense):**
         peel to **run-by** immediately — even if already in the mineral line.
@@ -110,3 +114,21 @@ worker-kill greed. Scenario matrix: [`COMBAT_SCENARIOS.md`](COMBAT_SCENARIOS.md)
 ## Enabled strategies
 
 `ling_rush`, `roach_transition`, `roach_contain`, and `bane_transition`.
+
+## Baneling morph (executor)
+
+After `bane_transition` builds a ready Baneling Nest, the executor morphs
+Zerglings every frame (`_maybe_morph_banelings`) **before** combat orders.
+Live SC2 ability ids drift from burnysc2 enums (`MORPHTOBANELING=4121` is
+stale; a ready nest exposes raw id **4119** on lings). Morph issues that
+live id and latches tags so combat cannot cancel the cocoon. Regression:
+`tests/test_baneling_morph_live_ability.py`.
+
+**Analyzer:** `baneling_morph_stall` fires when nest + morph-affordable banks +
+army exist for ≥45s with **zero** Banelings — distinct from `missing_gas_tech`
+(no nest/warren at all). See `tools/analyze_teacher_replay.py`
+(`baneling_morph_stall_seconds`) and MD **Flag hints**. Do not treat a gas
+bank under a finished nest as “eco fine”; check the morph ability path first.
+Placement / builder stalls chat `no placement → BANELINGNEST` /
+`no builder → …` (via `TeacherExecutor._intent_warn`) and flag as
+`chat_nest_placement_fail` / `chat_nest_builder_fail` (warren equivalents too).

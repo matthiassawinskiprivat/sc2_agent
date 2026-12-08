@@ -191,6 +191,11 @@ _TEACHER_INTENT_EVENT_RE = re.compile(
     r")(?P<details>.*)$",
     re.IGNORECASE,
 )
+# Executor tech stalls mirrored via TeacherExecutor._intent_warn.
+_TEACHER_BUILD_FAIL_RE = re.compile(
+    r"^no\s+(?P<fail>placement|builder)\s*(?:→|->)\s*(?P<structure>\S+)\s*$",
+    re.IGNORECASE,
+)
 
 
 def _parse_tip_size(bits: str) -> Optional[int]:
@@ -300,12 +305,30 @@ def parse_teacher_intent_event_chat(message: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def parse_teacher_build_fail_chat(message: str) -> Optional[Dict[str, Any]]:
+    """Parse executor nest/warren placement or builder stall chat lines."""
+    msg = (message or "").strip()
+    m = _TEACHER_BUILD_FAIL_RE.match(msg)
+    if not m:
+        return None
+    fail = m.group("fail").strip().lower()
+    structure = m.group("structure").strip().upper()
+    reason_key = f"no_{fail}_{structure.lower()}"
+    return {
+        "kind": "build_fail",
+        "fail": fail,
+        "structure": structure,
+        "reason_key": reason_key,
+    }
+
+
 def parse_teacher_chat(message: str) -> Optional[Dict[str, Any]]:
     """Best-effort parse of any Teacher analysis-oriented chat line."""
     return (
         parse_teacher_combat_chat(message)
         or parse_teacher_switch_chat(message)
         or parse_teacher_intent_event_chat(message)
+        or parse_teacher_build_fail_chat(message)
     )
 
 
@@ -485,6 +508,25 @@ def diagnose_chat(
         ):
             flags.append("chat_tip12_blocks_roach_push")
             break
+    # Tech placement / builder stalls from executor intent chat.
+    placement_structs = {
+        str(r.get("structure") or "").upper()
+        for r in intent
+        if r.get("kind") == "build_fail" and r.get("fail") == "placement"
+    }
+    builder_structs = {
+        str(r.get("structure") or "").upper()
+        for r in intent
+        if r.get("kind") == "build_fail" and r.get("fail") == "builder"
+    }
+    if "BANELINGNEST" in placement_structs:
+        flags.append("chat_nest_placement_fail")
+    if "ROACHWARREN" in placement_structs:
+        flags.append("chat_warren_placement_fail")
+    if "BANELINGNEST" in builder_structs:
+        flags.append("chat_nest_builder_fail")
+    if "ROACHWARREN" in builder_structs:
+        flags.append("chat_warren_builder_fail")
     return flags
 
 
@@ -1170,6 +1212,10 @@ def missing_midgame_tech(samples: Sequence[Sample]) -> List[str]:
             missing.append("missing_gas_tech")  # neither nest nor warren
         if int(structs.get("SPAWNINGPOOL", 0)) < 1:
             missing.append("missing_pool")
+    # Nest up + gas bank + lings, but zero Banelings for a long stretch —
+    # morph ability path broken (stale burnysc2 id / combat cancel).
+    if baneling_morph_stall_seconds(samples) >= _BANELING_MORPH_STALL_S:
+        missing.append("baneling_morph_stall")
     # Sliding-window flat gas (old whole-mid max-min missed 72→22 then flat).
     if _resource_income_stalled(
         samples, resource="vespene", structure="EXTRACTOR", after_t=180.0
@@ -1180,6 +1226,79 @@ def missing_midgame_tech(samples: Sequence[Sample]) -> List[str]:
     ):
         missing.append("mineral_income_stalled")
     return missing
+
+
+# Nest ready + morph-affordable + army, yet no Baneling for this long → stall.
+_BANELING_MORPH_STALL_S = 45.0
+_BANELING_MORPH_MIN_ARMY = 8
+_BANELING_MORPH_MIN_GAS = 50
+_BANELING_MORPH_MIN_MINERALS = 25
+
+
+def _baneling_count(comp: Optional[Dict[str, int]]) -> int:
+    if not comp:
+        return 0
+    return int(comp.get("BANELING", 0) or 0) + int(
+        comp.get("BANELINGBURROWED", 0) or 0
+    )
+
+
+def baneling_morph_stall_seconds(samples: Sequence[Sample]) -> float:
+    """
+    Seconds where Baneling Nest is present, banks can pay a morph, army is
+    online, and **zero** Banelings exist.
+
+    Catches the Power-replay failure mode: nest finishes, gas climbs to
+    hundreds, pure ling army, morph ability id wrong / cancelled → never a
+    Baneling. Distinct from ``missing_gas_tech`` (no nest at all).
+    """
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        structs = dict(a.structures or {})
+        if int(structs.get("BANELINGNEST", 0) or 0) < 1:
+            continue
+        if _baneling_count(a.own_comp) > 0:
+            continue
+        if int(a.own_army_n) < _BANELING_MORPH_MIN_ARMY:
+            continue
+        if int(a.vespene) < _BANELING_MORPH_MIN_GAS:
+            continue
+        if int(a.minerals) < _BANELING_MORPH_MIN_MINERALS:
+            continue
+        total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+# Short hints for MD reports when a flag fires (keep actionable).
+_FLAG_HINTS: Dict[str, str] = {
+    "missing_gas_tech": (
+        "Extractor + gas bank mid-game but no Baneling Nest / Roach Warren — "
+        "bane/roach transition BUILD path stalled."
+    ),
+    "baneling_morph_stall": (
+        "Baneling Nest up with morph-affordable banks and army, but zero "
+        "Banelings for ≥45s — check live morph ability id "
+        "(`_resolve_baneling_morph_ability_id`) and combat morph latch "
+        "(stale burnysc2 4121 vs live 4119 was the Power-replay bug)."
+    ),
+    "missing_pool": "Spawning Pool missing late with gas online — opening BO broke.",
+    "chat_nest_placement_fail": (
+        "Teacher chat: `no placement → BANELINGNEST` — pool-ring creep "
+        "placement failed (crowded main / creep / can_place)."
+    ),
+    "chat_warren_placement_fail": (
+        "Teacher chat: `no placement → ROACHWARREN` — pool-ring placement "
+        "failed; check creep and hatch crowding."
+    ),
+    "chat_nest_builder_fail": (
+        "Teacher chat: `no builder → BANELINGNEST` — no free drone to start "
+        "the nest (all gas/building/reserved)."
+    ),
+    "chat_warren_builder_fail": (
+        "Teacher chat: `no builder → ROACHWARREN` — no free drone to start "
+        "the warren."
+    ),
+}
 
 
 # Sustained flat bank with workers + structure alive → mining not producing.
@@ -1548,6 +1667,7 @@ def write_report(
             gas_bleed_with_mineral_bank_seconds(samples), 1
         ),
         "dual_gas_stall_s": round(dual_gas_stall_seconds(samples), 1),
+        "baneling_morph_stall_s": round(baneling_morph_stall_seconds(samples), 1),
         "home_guard_move_soft_lock_s": round(
             home_guard_move_soft_lock_seconds(samples), 1
         ),
@@ -1596,11 +1716,22 @@ def write_report(
         f"- structures@end: `{last_structs}`",
         f"- no_attack / no_scout: **{report['no_attack_s']}s** / "
         f"**{report['no_scout_s']}s**",
+        f"- baneling morph stall: **{report['baneling_morph_stall_s']}s** "
+        f"(nest + morph bank, zero Banelings)",
         f"- flags: {', '.join(flags) if flags else '(none)'}",
         "",
+    ]
+    hint_lines = [
+        f"- `{f}`: {_FLAG_HINTS[f]}" for f in flags if f in _FLAG_HINTS
+    ]
+    if hint_lines:
+        lines.extend(["### Flag hints", ""] + hint_lines + [""])
+    lines.extend(
+        [
         "## Teacher chat (combat intent)",
         "",
-    ]
+        ]
+    )
     intent_rows = list(chat_summary.get("teacher_intent") or [])
     if not intent_rows:
         lines.append(

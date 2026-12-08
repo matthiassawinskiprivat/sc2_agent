@@ -182,7 +182,7 @@ _FOCUS_PICK_RADIUS = 22.0  # prefer focus targets near the army centroid
 # Do not open a local fight with a tip-of-the-spear (2 lings vs bio).
 # Rebound / mid-game waves need a real ball; the opening timing leaves at 6.
 _MIN_ENGAGE_COUNT = 12
-_MIN_TIMING_ENGAGE_COUNT = 6  # matches ling_rush attack gate (speed + 6)
+_MIN_TIMING_ENGAGE_COUNT = 6  # matches ling_rush attack / force_forward pool gate
 # Force-commit through a screen only for the classic opening pack — larger
 # balls still use the advantage / disengage latch (8–10 ling holds).
 _MAX_TIMING_FORCE_COMMIT = 7
@@ -330,11 +330,16 @@ _BANELING_MORPH_ABILITY_VALUES = frozenset(
     {
         int(AbilityId.MORPHTOBANELING_BANELING.value),
         int(AbilityId.MORPHZERGLINGTOBANELING_BANELING.value),
+        # Live ladder / AI Arena patch id observed with a ready nest
+        # (burnysc2 enum still lists MORPHTOBANELING=4121; query returns 4119).
+        4119,
     }
 )
 
 
-def _is_morphing_baneling(unit: Any) -> bool:
+def _is_morphing_baneling(
+    unit: Any, *, extra_ability_ids: Optional[Set[int]] = None
+) -> bool:
     """Cocoons / in-flight morph orders must not get attack/rally overrides."""
     type_id = getattr(unit, "type_id", None)
     if type_id in (
@@ -345,6 +350,9 @@ def _is_morphing_baneling(unit: Any) -> bool:
         and "BANELINGCOCOON" in str(getattr(type_id, "name", type_id) or "").upper()
     ):
         return True
+    morph_ids = _BANELING_MORPH_ABILITY_VALUES
+    if extra_ability_ids:
+        morph_ids = morph_ids | frozenset(int(x) for x in extra_ability_ids)
     orders = getattr(unit, "orders", None) or []
     for order in orders:
         ability = getattr(order, "ability", None) or getattr(order, "ability_id", None)
@@ -357,12 +365,12 @@ def _is_morphing_baneling(unit: Any) -> bool:
             if raw is None:
                 continue
             try:
-                if int(getattr(raw, "value", raw)) in _BANELING_MORPH_ABILITY_VALUES:
+                if int(getattr(raw, "value", raw)) in morph_ids:
                     return True
             except (TypeError, ValueError):
                 continue
         try:
-            if int(ability) in _BANELING_MORPH_ABILITY_VALUES:
+            if int(ability) in morph_ids:
                 return True
         except (TypeError, ValueError):
             pass
@@ -1998,6 +2006,30 @@ def _is_zergling_unit(unit: Any) -> bool:
     )
 
 
+def _is_force_forward_diver(unit: Any) -> bool:
+    """Lings + Banelings join the worker dive / FE flood; Roaches stay home (L18)."""
+    return _is_zergling_unit(unit) or _is_baneling(unit)
+
+
+def force_forward_dive_floor(enemies: Sequence[Any]) -> int:
+    """
+    Minimum dive bodies before leaving home.
+
+    Always ≥ ``_MIN_TIMING_ENGAGE_COUNT`` (6). When enemy combat is visible,
+    require at least that many divers (capped at ``_MIN_ENGAGE_COUNT``) so
+    2-ling SCV taps and tip-trickles never leave.
+    """
+    combat_n = sum(
+        1
+        for e in enemies
+        if _is_enemy_combatant(e) and not _is_worker(e)
+    )
+    return max(
+        _MIN_TIMING_ENGAGE_COUNT,
+        min(_MIN_ENGAGE_COUNT, int(combat_n)),
+    )
+
+
 def select_expo_watch_tip(
     army: Sequence[Any],
     *,
@@ -3258,6 +3290,9 @@ class StubCombatController:
         self._cmd_engage_army: Optional[bool] = None
         # Sticky expo-watch tip tags (refill when dead).
         self._expo_watch_tip_tags: Set[int] = set()
+        # Executor Baneling morph latch — skip attack until cocoon / timeout.
+        self.baneling_morph_tags: Set[int] = set()
+        self.baneling_morph_ability_ids: Set[int] = set()
 
     @property
     def all_in_active(self) -> bool:
@@ -3661,13 +3696,34 @@ class StubCombatController:
         Zealot/Adept are already on the pack, **abort** the dive (L13) so
         enough bodies survive for the run-by.
 
-        ZvZ (L28): if enemy Zerglings are in reach of the pack / main, **fight
-        them first** — do not peel off onto drones mid-trade.
+        Combat-before-workers (L28/L31): if enemy **combat** is in reach of
+        the pack / main (Zerglings, Marines, Marauders, … — **not**
+        Zealot/Adept), **fight them first**. Do not peel onto workers mid-trade
+        once SCVs/drones enter vision.
 
         ``flood_expanded`` (L5/L25): FE natural flood — fight defending army
         instead of chewing the townhall while ignoring units.
+
+        Pool gate (L32): never leave with fewer than 6 divers (Lings +
+        Banelings); raise the floor to match visible enemy combatants.
         """
+        ready = list(army)
+        floor = force_forward_dive_floor(enemies)
+        if len(ready) < floor:
+            # Form up on the ramp — do not trickle 1–2 into SCVs / the FE.
+            self._holding_for_wave = True
+            self._fight_committed = False
+            self._retreating_tags.clear()
+            self._reset_commit_latches()
+            rally = own_main_ramp_park_point(bot) or home
+            if do is not None and isinstance(rally, Point2):
+                for unit in ready:
+                    do(unit.move(rally))
+            return
+
         if flood_expanded:
+            self._holding_for_wave = False
+            self._fight_committed = True
             self._apply_expanded_ling_flood(
                 bot,
                 army,
@@ -3685,6 +3741,7 @@ class StubCombatController:
         self._clear_wave_hold()
         self._fragile_disengaging = False
         self._anchor_disengaging = False
+        self._holding_for_wave = False
         self._fight_committed = True
 
         has_anti_melee = any(_is_ling_runby_ignore(e) for e in enemies)
@@ -3717,11 +3774,12 @@ class StubCombatController:
                     do(unit.move(flee if flee is not None else up))
             return
 
-        # L28: clear enemy Zerglings before chewing drones (ZvZ trades).
-        enemy_lings = [
+        # L28/L31: clear nearby combat (not Zealot/Adept) before workers.
+        dive_combat = [
             e
             for e in enemies
-            if _is_zergling_unit(e)
+            if _is_enemy_combatant(e)
+            and not _is_ling_runby_ignore(e)
             and pack_can_hit_enemy(army, e)
             and (
                 _near_objective(e, target)
@@ -3732,9 +3790,9 @@ class StubCombatController:
                 )
             )
         ]
-        if enemy_lings:
+        if dive_combat:
             focus = select_squad_focus_target(
-                enemy_lings, army, sticky_tag=self._focus_tag
+                dive_combat, army, sticky_tag=self._focus_tag
             )
             focus_tag = getattr(focus, "tag", None) if focus is not None else None
             self._focus_tag = int(focus_tag) if focus_tag is not None else None
@@ -3746,7 +3804,7 @@ class StubCombatController:
                 )
                 local = select_local_acquire_target(
                     unit,
-                    enemy_lings,
+                    dive_combat,
                     assigned=focus,
                     return_fire=True,
                 )
@@ -3768,7 +3826,7 @@ class StubCombatController:
                     )
                     continue
                 if unit_in_main:
-                    # In the main ling fight — a-move into the ball, not drones.
+                    # In the main fight — a-move into the combat ball, not SCVs.
                     march = (
                         getattr(focus, "position", None)
                         if focus is not None
@@ -4004,15 +4062,24 @@ class StubCombatController:
         do = getattr(bot, "do", None)
         # Skip Baneling morphs — attack/rally would cancel them (iter16: 538g
         # bank, nest up, zero Banelings). Also skip units that already got a
-        # command this frame (executor morphs before combat).
+        # command this frame (executor morphs before combat). Latch covers the
+        # gap before the morph order appears in unit.orders next observation.
         received = getattr(bot, "unit_tags_received_action", None)
         received_tags: Set[int] = received if isinstance(received, set) else set()
+        morph_latched = getattr(self, "baneling_morph_tags", None)
+        morph_tags: Set[int] = (
+            set(int(t) for t in morph_latched)
+            if isinstance(morph_latched, (set, frozenset, list, tuple))
+            else set()
+        )
+        extra_ids = getattr(self, "baneling_morph_ability_ids", None)
         army = [
             u
             for u in self._iter_own_units(bot)
             if _is_army_unit(u)
-            and not _is_morphing_baneling(u)
+            and not _is_morphing_baneling(u, extra_ability_ids=extra_ids)
             and int(getattr(u, "tag", -1)) not in received_tags
+            and int(getattr(u, "tag", -1)) not in morph_tags
         ]
         home = _home_point(bot)
 
@@ -4105,22 +4172,24 @@ class StubCombatController:
         if force_forward:
             # Clear stale expo-watch tip so leftover tags cannot strand 2 lings.
             self._expo_watch_tip_tags.clear()
-            self._holding_for_wave = False
-            self._fight_committed = True
             # Commit-dive owns the whole frame: do NOT fall through into
             # attack-move / Zealot-avoid / natural-focus logic. Attack-moving
             # toward the main used to stop the pack on the natural screen
             # forever (avoid dance + outer-building focus).
-            # L18: only Zerglings dive; Roaches stay home until the Roach attack
-            # gate — but they must *fight* a home raid (never move soft-lock).
+            # L18: Lings + Banelings dive; Roaches stay home until the Roach
+            # attack gate — but they must *fight* a home raid (never move
+            # soft-lock). Banelings used to be parked as home_guard so only
+            # 1–2 leftover Lings trickled into the main.
             if (
                 combat_cmd.command_type == CommandType.ATTACK
                 and isinstance(target, Point2)
                 and army
                 and do is not None
             ):
-                lings = [u for u in army if _is_zergling_unit(u)]
-                home_guard = [u for u in army if not _is_zergling_unit(u)]
+                divers = [u for u in army if _is_force_forward_diver(u)]
+                home_guard = [
+                    u for u in army if not _is_force_forward_diver(u)
+                ]
                 enemies = self._iter_enemies(bot)
                 if home_guard:
                     self._park_or_defend_home_guard(
@@ -4130,10 +4199,10 @@ class StubCombatController:
                         home=home,
                         do=do,
                     )
-                if lings:
+                if divers:
                     self._apply_force_forward_dive(
                         bot,
-                        lings,
+                        divers,
                         enemies=enemies,
                         target=target,
                         home=home,

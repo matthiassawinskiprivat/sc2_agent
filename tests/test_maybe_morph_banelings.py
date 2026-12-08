@@ -1,12 +1,31 @@
 """Baneling morph runs every frame when nest+gas are up (non-macro)."""
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
+from sc2.ids.ability_id import AbilityId
 from sc2.ids.unit_typeid import UnitTypeId
-from sc2.position import Point2
+from sc2.unit_command import UnitCommand
 
-from src.teacher.executor import TeacherExecutor
+from src.teacher.executor import TeacherExecutor, _RawAbilityId
+
+
+def _lings(n: int):
+    lings = []
+    for i in range(n):
+        ling = MagicMock()
+        ling.tag = i + 1
+        ling.type_id = UnitTypeId.ZERGLING
+        ling.is_ready = True
+        ling.__call__ = MagicMock(return_value=f"morph-{i}")
+        # object.__new__(UnitCommand) path needs a real-looking Unit class name
+        # only when type(ling).__name__ == "Unit"; MagicMock is fine for raw path.
+        lings.append(ling)
+    ready = MagicMock()
+    ready.__iter__ = lambda self: iter(lings)
+    group = MagicMock()
+    group.ready = ready
+    return lings, group
 
 
 def test_maybe_morph_banelings_calls_morph_when_nest_and_gas():
@@ -53,9 +72,8 @@ def test_maybe_morph_banelings_skips_without_gas():
     asyncio.run(_run())
 
 
-def test_morph_banelings_uses_real_ability_id():
-    """Must use MORPHTOBANELING_BANELING (4121), not the dead alias 80."""
-    from sc2.ids.ability_id import AbilityId
+def test_morph_banelings_uses_live_query_ability_id():
+    """Prefer raw available-ability id (4119) over stale enum 4121."""
 
     async def _run():
         bot = MagicMock()
@@ -63,41 +81,26 @@ def test_morph_banelings_uses_real_ability_id():
         bot.vespene = 100
         bot.actions = []
         bot.unit_tags_received_action = set()
-        bot.units = MagicMock()
-        lings = []
-        for i in range(10):
-            ling = MagicMock()
-            ling.tag = i + 1
-            ling.type_id = UnitTypeId.ZERGLING
-            ling.is_ready = True
-            ling.side_effect = None
-            # unit(ability) → command (mock path; real Units use UnitCommand)
-            ling.__call__ = MagicMock(return_value=f"morph-{i}")
-            lings.append(ling)
-        ready = MagicMock()
-        ready.__iter__ = lambda self: iter(lings)
-        group = MagicMock()
-        group.ready = ready
+        bot.client = None  # force cached / game_data path below
+        lings, group = _lings(10)
         bot.units = MagicMock(return_value=group)
 
         ex = TeacherExecutor()
+        ex._baneling_morph_ability_id = 4119
         calls = []
         bot.do = MagicMock(side_effect=lambda a, **_k: calls.append(a) or True)
         await ex._morph_banelings(bot, 3)
         assert len(calls) == 3
-        for ling in lings[:3]:
-            ling.assert_any_call(AbilityId.MORPHTOBANELING_BANELING)
-        # Dead alias must never be used.
-        for ling in lings:
-            for c in ling.call_args_list:
-                assert c.args[0] != AbilityId.MORPHZERGLINGTOBANELING_BANELING
+        for cmd in calls:
+            assert isinstance(cmd, UnitCommand)
+            assert int(cmd.ability.value) == 4119
+            assert not isinstance(cmd.ability, AbilityId)
 
     asyncio.run(_run())
 
 
 def test_morph_banelings_lowers_reserve_when_gas_available():
     """With vespene≥100, reserve 2 so a small post-crush pack can still morph."""
-    from sc2.ids.ability_id import AbilityId
 
     async def _run():
         bot = MagicMock()
@@ -105,36 +108,22 @@ def test_morph_banelings_lowers_reserve_when_gas_available():
         bot.vespene = 150
         bot.actions = []
         bot.unit_tags_received_action = set()
-        lings = []
-        for i in range(5):
-            ling = MagicMock()
-            ling.tag = i + 1
-            ling.type_id = UnitTypeId.ZERGLING
-            ling.is_ready = True
-            ling.__call__ = MagicMock(return_value=f"morph-{i}")
-            lings.append(ling)
-        ready = MagicMock()
-        ready.__iter__ = lambda self: iter(lings)
-        group = MagicMock()
-        group.ready = ready
+        bot.client = None
+        lings, group = _lings(5)
         bot.units = MagicMock(return_value=group)
         bot.do = MagicMock(return_value=True)
 
         ex = TeacherExecutor()
+        ex._baneling_morph_ability_id = 4119
         await ex._morph_banelings(bot, 8)
         # 5 lings, reserve 2 → up to 3 morphs.
         assert bot.do.call_count == 3
-        for ling in lings[:3]:
-            ling.assert_any_call(AbilityId.MORPHTOBANELING_BANELING)
-        assert not lings[3].called
-        assert not lings[4].called
+        assert set(ex._baneling_morph_until) == {1, 2, 3}
 
-        # Low gas → reserve 4, so only 1 of 5 can morph.
+        # Low gas → reserve 4, so only 1 of 5 can morph (latched tags skipped).
         bot.vespene = 50
         bot.do.reset_mock()
-        for ling in lings:
-            ling.reset_mock()
-            ling.__call__ = MagicMock(return_value=f"morph-{ling.tag}")
+        ex._baneling_morph_until.clear()
         await ex._morph_banelings(bot, 8)
         assert bot.do.call_count == 1
 
@@ -149,29 +138,19 @@ def test_morph_banelings_strips_pending_combat_actions():
         bot.minerals = 200
         bot.vespene = 100
         bot.unit_tags_received_action = {1, 2, 99}
+        bot.client = None
 
         class _Act:
             def __init__(self, tag):
                 self.unit = MagicMock(tag=tag)
 
         bot.actions = [_Act(1), _Act(99), _Act(2)]
-
-        lings = []
-        for i in range(10):
-            ling = MagicMock()
-            ling.tag = i + 1
-            ling.type_id = UnitTypeId.ZERGLING
-            ling.is_ready = True
-            ling.__call__ = MagicMock(return_value=f"morph-{i}")
-            lings.append(ling)
-        ready = MagicMock()
-        ready.__iter__ = lambda self: iter(lings)
-        group = MagicMock()
-        group.ready = ready
+        lings, group = _lings(10)
         bot.units = MagicMock(return_value=group)
         bot.do = MagicMock(return_value=True)
 
         ex = TeacherExecutor()
+        ex._baneling_morph_ability_id = 4119
         await ex._morph_banelings(bot, 2)
         remaining_tags = {int(a.unit.tag) for a in bot.actions}
         assert 1 not in remaining_tags
@@ -212,3 +191,10 @@ def test_apply_morphs_banelings_before_combat():
         assert order == ["morph", "combat"]
 
     asyncio.run(_run())
+
+
+def test_raw_ability_id_value_for_combine_actions():
+    raw = _RawAbilityId(4119)
+    assert raw.value == 4119
+    assert raw == _RawAbilityId(4119)
+    assert raw != AbilityId.MORPHTOBANELING_BANELING

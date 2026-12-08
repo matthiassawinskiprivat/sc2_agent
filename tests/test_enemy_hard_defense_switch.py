@@ -325,7 +325,7 @@ def test_army_crushed_still_switches_by_race_after_timing():
 
 
 def test_ling_rush_early_lings_dive_even_before_speed():
-    """First Zerglings force_forward dive immediately; speed unlocks the YAML wave."""
+    """Pooled Zerglings (≥6) force_forward dive before speed; speed unlocks YAML wave."""
     switcher = make_switcher("ling_rush")
     kernel = TeacherKernel(switcher=switcher)
     base = dict(

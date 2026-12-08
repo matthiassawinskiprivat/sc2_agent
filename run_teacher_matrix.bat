@@ -5,10 +5,14 @@ REM
 REM Usage:
 REM   run_teacher_matrix.bat
 REM   run_teacher_matrix.bat --difficulty Hard --workers 2
-REM   run_teacher_matrix.bat --maps AbyssalReefAIE --repeats 1 --max-steps 50
+REM   run_teacher_matrix.bat --maps AbyssalReefAIE --strategies ling_rush --max-steps 50
 REM   run_teacher_matrix.bat --dry-run
 REM
-REM Default: all ladder maps x T/Z/P x 3 repeats; abort when losses > 10.
+REM Default: ling_rush x all AI builds x T/Z/P x AI Arena season maps (~105);
+REM   --maps all for every local ladder file; bane/roach YAMLs are in-game
+REM   transitions — use --strategies all to drill them;
+REM   Random race/strategy/RandomBuild excluded; abort when losses > 10.
+REM Loss replays: {strategy}__{diff}__{race}__{ai_build}__{map}__r01.SC2Replay
 REM Resume: re-run the same command; finished job_ids in results.jsonl are skipped.
 REM Loss replays in replays\teacher_matrix are KEPT by default for manual review.
 REM New clean suite (wipes results + loss replays): run_teacher_matrix.bat --fresh ...

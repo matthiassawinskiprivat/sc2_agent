@@ -5,7 +5,7 @@ REM
 REM Usage:
 REM   analyze_teacher_replay.bat
 REM   analyze_teacher_replay.bat replays\teacher_matrix
-REM   analyze_teacher_replay.bat replays\teacher_matrix\ling_rush__Hard__Protoss__AbyssalReefAIE__r01.SC2Replay
+REM   analyze_teacher_replay.bat replays\teacher_matrix\ling_rush__Hard__Protoss__Timing__AbyssalReefAIE__r01.SC2Replay
 
 cd /d "%~dp0"
 

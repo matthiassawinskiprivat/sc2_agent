@@ -163,7 +163,7 @@ def test_attack_standing_at_six_lings():
 
 
 def test_timing_attack_waits_for_six_lings_but_early_dive_is_open():
-    """Speed+6 unlocks the timed wave; early_expo_scout already ATTACKs the main."""
+    """Speed+6 unlocks the timed wave; early_expo_scout also needs ≥6 (L32)."""
     world = WorldState(
         minerals=50,
         supply_left=10,
@@ -175,8 +175,23 @@ def test_timing_attack_waits_for_six_lings_but_early_dive_is_open():
         enemy_start=(100.0, 100.0),
     )
     gaps = gaps_from_strategy(world, _ling_goals())
-    assert any(g.goal_id == "early_expo_scout" and g.kind == "ATTACK" for g in gaps)
+    # 5 lings: neither early scout nor timed wave yet.
+    assert not any(g.goal_id == "early_expo_scout" and g.kind == "ATTACK" for g in gaps)
     assert not any(g.goal_id == "attack" for g in gaps)
+
+    world6 = WorldState(
+        minerals=50,
+        supply_left=10,
+        unit_counts={"DRONE": 12, "OVERLORD": 2, "ZERGLING": 6},
+        structure_counts={"HATCHERY": 1, "EXTRACTOR": 1, "SPAWNINGPOOL": 1},
+        larva=1,
+        upgrades={"ZERGLINGMOVEMENTSPEED"},
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+    )
+    gaps6 = gaps_from_strategy(world6, _ling_goals())
+    assert any(g.goal_id == "early_expo_scout" and g.kind == "ATTACK" for g in gaps6)
+    assert any(g.goal_id == "attack" for g in gaps6)
 
 
 def test_drones_saturate_only_after_speed_started():
@@ -193,12 +208,27 @@ def test_drones_saturate_only_after_speed_started():
     assert any(g.unit == "DRONE" and g.kind == "TRAIN" for g in gaps)
 
 
-def test_early_expo_scout_opens_with_first_ling():
-    """First Zerglings open an ATTACK gate on the enemy main (not natural DEFEND)."""
+def test_early_expo_scout_opens_with_six_lings():
+    """L32: ATTACK gate on the enemy main opens at ≥6 Lings (not the first egg)."""
+    world_few = WorldState(
+        minerals=50,
+        supply_left=10,
+        unit_counts={"DRONE": 12, "OVERLORD": 2, "ZERGLING": 2},
+        structure_counts={"HATCHERY": 1, "EXTRACTOR": 1, "SPAWNINGPOOL": 1},
+        larva=1,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(90.0, 70.0),
+    )
+    gaps_few = gaps_from_strategy(world_few, _ling_goals())
+    assert not any(
+        g.goal_id == "early_expo_scout" and g.kind == "ATTACK" for g in gaps_few
+    )
+
     world = WorldState(
         minerals=50,
         supply_left=10,
-        unit_counts={"DRONE": 12, "OVERLORD": 2, "ZERGLING": 1},
+        unit_counts={"DRONE": 12, "OVERLORD": 2, "ZERGLING": 6},
         structure_counts={"HATCHERY": 1, "EXTRACTOR": 1, "SPAWNINGPOOL": 1},
         larva=1,
         own_start=(10.0, 10.0),

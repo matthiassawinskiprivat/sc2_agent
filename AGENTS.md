@@ -113,6 +113,35 @@ When making changes to observations, actions, or config wiring, always consult t
 
 The scripted **Teacher** (`src/teacher/`, matrix under `artifacts/teacher_matrix/`) is a separate Zerg bot from the RL curriculum. Detail: `src/teacher/ECONOMY.md`, `src/teacher/ARMY.md`, `src/teacher/COMBAT_SCENARIOS.md`, `src/teacher/GAS_SCENARIOS.md`, `src/teacher/milestones.py`, `src/teacher/strategies/*.yaml`.
 
+### Ladder matrix suite (mandatory pairing)
+
+Orchestrator: [`tools/run_teacher_matrix.py`](tools/run_teacher_matrix.py) / `run_teacher_matrix.bat`. Regression: `tests/test_teacher_matrix.py` (`test_resolve_strategies_default_is_ling_rush_only`, `test_strategy_enemy_race_gates`, `test_resolve_ai_builds_excludes_randombuild`, `test_resolve_maps_default_is_ai_arena_season`).
+
+**Default start = `ling_rush` only** (the sole top-level opening). `bane_transition` / `roach_transition` / `roach_contain` / `roach_timing` are **midgame transitions** switched into from `ling_rush` — never default matrix starts. **Default maps = current AI Arena season pool** (`AI_ARENA_SEASON_MAPS` in the orchestrator — not every file under `train/maps/ladder`). Shape: `ling_rush` × **all named AI builds** (Rush/Timing/Power/Macro/Air) × T/Z/P × **season maps** × 1 ≈ **105** games (7 maps × 5 builds × 3 races). Use `--strategies all` only to drill transition YAMLs as forced starts; `--ai-builds Timing` to shrink to one personality; `--maps all` only when you explicitly want the full local ladder directory.
+
+When a midgame YAML **is** forced as a start, race gates (`_STRATEGY_ENEMY_RACES`, must stay aligned with `ling_rush.yaml` switches):
+
+| Forced start | Enemy races | Notes |
+|--------------|-------------|--------|
+| `bane_transition` | **Terran only** | Never Zerg / Protoss |
+| `roach_transition` | **Zerg + Protoss** | Never Terran |
+| `roach_timing` | **Zerg + Protoss** | Never Terran |
+| `roach_contain` | **Protoss only** | Empty-natural contain path |
+| `ling_rush` | Terran + Zerg + Protoss | Default opening |
+
+Also mandatory for matrix jobs:
+
+| Rule | Detail |
+|------|--------|
+| **Default strategies** | `ling_rush` only — do **not** put transition YAMLs back in the default suite |
+| **No `Random` race** | `resolve_races` drops it |
+| **No `random` strategy** | Never a matrix starting BO |
+| **No `RandomBuild`** | Default AI builds are **all named** personalities (Rush/Timing/Power/Macro/Air); never RandomBuild |
+| **Season maps only** | Default `--maps` is the current AI Arena season pool (`AI_ARENA_SEASON_MAPS`); not all ~20 local ladder files. `--maps all` is opt-in |
+| **Loss replay stem** | `{strategy}__{diff}__{race}__{ai_build}__{map}__r01.SC2Replay` — enemy AI build **must** appear in the filename |
+
+Do **not** reintroduce “all YAMLs × T/Z/P” or “all local ladder maps” as the default. Changing default starts, race gates, or the season map list requires updating `DEFAULT_STRATEGIES` / `_STRATEGY_ENEMY_RACES` / `AI_ARENA_SEASON_MAPS`, the named tests above, and this section in the same change.
+
 ### Preserving behavior across chat sessions (mandatory)
 
 Cross-session chat memory and long prose in this file are **not** enough. Fixes keep getting undone because a new request adds a latch that silently contradicts an older one (classic: “kill more drones” vs “never fight Zealots”).
@@ -136,10 +165,10 @@ User-stated combat intent (keep aligned with scenario **L1–L5** / **L9–L10**
 
 | Rule | Detail |
 |------|--------|
-| **Prefer chat over console for durable game intent** | Anything useful to diagnose a loss later (army mode, peel, dive, strategy switch, hard defense / crush / wall / timing wave / main cleared) goes through `TeacherBot._intent_chat` → `chat_send(..., team_only=True)`, **not** `logger.info`. Console keeps smoke/startup/debug only. |
-| **Keep lines parseable** | Follow the existing templates (`STRATEGY COMMAND at (x,y) … — reason`, `switch → name`). If you add a new message kind, extend `parse_teacher_chat` / `diagnose_chat` **in the same change** and add a unit test. |
+| **Prefer chat over console for durable game intent** | Anything useful to diagnose a loss later (army mode, peel, dive, strategy switch, hard defense / crush / wall / timing wave / main cleared, nest/warren `no placement` / `no builder`) goes through `TeacherBot._intent_chat` / `TeacherExecutor._intent_warn` → `chat_send(..., team_only=True)`, **not** `logger.warning` alone. Console keeps smoke/startup/debug only. |
+| **Keep lines parseable** | Follow the existing templates (`STRATEGY COMMAND at (x,y) … — reason`, `switch → name`, `no placement → BANELINGNEST`). If you add a new message kind, extend `parse_teacher_chat` / `diagnose_chat` **in the same change** and add a unit test. |
 | **Debounce, do not spam** | Status lines should change when intent changes (existing ~2s debounce is fine). Flooding chat hurts readability and analysis. |
-| **Analyzer flags are first-class** | Chat-derived flags (`chat_redive_after_runby`, `chat_missing_during_fights`, …) belong next to engagement flags; update `diagnose_chat` when adding new intent patterns. |
+| **Analyzer flags are first-class** | Chat-derived flags (`chat_redive_after_runby`, `chat_missing_during_fights`, `chat_nest_placement_fail`, …) belong next to engagement flags; update `diagnose_chat` when adding new intent patterns. Economy/tech stalls too: `missing_gas_tech` (no nest/warren), `baneling_morph_stall` (nest + gas bank + army but **zero Banelings** ≥45s — morph ability path, not “eco fine”). Add MD `_FLAG_HINTS` when introducing a new stall flag. |
 
 Future assistants: when fixing Teacher combat/eco bugs, ask “would a short chat line make this visible in the replay report?” — if yes, add it.
 
@@ -151,6 +180,7 @@ These apply whenever you touch Teacher economy, executor, or combat parking — 
 |-----------|--------|
 | **Never stall the BO on “ready”** | **Started** buildings / research count as progress (`pending` / `total` / `townhalls_started()`). Do not gate the next step on Hatch / Warren / Lair / upgrade *finishing*. Morph timers run in parallel with the rest of the BO. |
 | **No army on the mineral line** | Idle / home combat units park on the **main ramp** (`own_main_ramp_park_point`), never between Hatch and minerals. Detachment `hold_pos` must not override the ramp with `own_start`. |
+| **No buildings on mineral/gas paths** | Pool / nest / warren / evo (and any other hatch-local structure) must **not** place between Hatch↔minerals **or** Hatch↔geyser — both choke income. `blocks_base_worker_paths` rejects corridor cells; anchors use `perimeter_building_anchor` / filtered pool creep ring. Never revive “pool between hatch and gas”. Regression: `tests/test_teacher_pool_placement.py`, `tests/test_build_placement_retries.py`. |
 | **Milestone lookahead does not jump** | Economy lookahead is only the **immediate next** pipeline milestone. Never skip a still-relevant step by treating a later tech building as lookahead. |
 | **Gas quota 0 must clear workers** | When the planner sets `gas_workers=0`, the executor must pull gas drones off (**G5/G6** in [`GAS_SCENARIOS.md`](src/teacher/GAS_SCENARIOS.md): carriers return cargo first). Do not invent a competing occupancy rule in speed-mining. |
 | **Expand→saturate→warren phase lock** | [`src/teacher/bo_phase.py`](src/teacher/bo_phase.py) for `roach_transition` **and** `roach_contain` (`uses_expand_saturate_warren`): `PRE_EXPAND` → gas=0 + no warren/lair; `SATURATE` → drones to **`EXPAND_SATURATE_DRONES` (20)** (gas=0) before warren — not full 16/base; cap held through the Roach ball; **no 3rd Hatch** until `ARMY_TECH` (contain: after warren + 20 Roaches + Lair). Premature 3rd must not reopen a drone flood. `townhalls_started()` is **in-game** only (not speculative expand latches). |
@@ -172,7 +202,7 @@ Specific to the mid-game switch after the ling timing (not global Teacher law). 
 
 | Contract | Detail |
 |----------|--------|
-| **Early ling scout** | Dive the enemy **main** (`force_forward`) to distract workers; attack per-unit once a ling reaches them. If the **enemy expanded** (FE): **all** Lings flood the **natural** (no tip-2); **fight defenders first** then the expo (**L25**); when the FE is wiped **continue into main** (**L26**); **lings-only** compose (no drone rebuild); no roach/bane switch — scout counts townhall **instances** + latches (**L5**). On **1-base** Zealot/Adept/Roach ball **or ZvZ enemy Lings roughly as many as ours** (**L27**) **or Queen + nearby drones with &lt;12 own Lings** (**L29**): peel to run-by immediately (even mid mineral-line) — never stay to fight a defended main / equal ling army / under-manned Queen+drone ball. Spy enemy **Roach Warren** → **immediate** `roach_transition` (**L30**). Run-by: **2 tip** on **leave-path flanks** (ling sight of move-out, ≥30 from enemy main — never blend tip toward deep rest); **2 tip at enemy natural** (stay alive, scout); **rest** near main (≈28–55 out) **off leave path** (**L15/L16**); dive workers **only after they leave the enemy natural toward us** (**L17**); **Roaches never join run-by** — park on own main ramp when safe, **attack** if home/ramp is raided (**L18**); after **Glial+Burrow+Claws** drop run-by and **full-army push** (**L19**). Source of truth: [`COMBAT_SCENARIOS.md`](src/teacher/COMBAT_SCENARIOS.md). Latched peel **overrides** `home_under_attack` recall (L3). No dive through mid-corridor balls (L12). No per-frame `move` soft-lock at the natural (L11). Tip must not poke ranged ramp (L9). Tip vision of leave: **L14**. Switch eco (`roach_contain` / `roach_transition` / bane). Kernel keeps `ling_runby` until crushed or upgrades done. **Source of truth:** [`src/teacher/COMBAT_SCENARIOS.md`](src/teacher/COMBAT_SCENARIOS.md) + named tests. |
+| **Early ling scout** | Pool **≥6** Lings (more vs visible combat — **L32**), then dive the enemy **main** (`force_forward`); Banelings join the dive; attack per-unit once a ling reaches them. Mid-dive: **kill combat before workers** (Marines/bio before SCVs — **L31**; enemy Lings before drones — **L28**). If the **enemy expanded** (FE): **all** Lings flood the **natural** (no tip-2); **fight defenders first** then the expo (**L25**); when the FE is wiped **continue into main** (**L26**); **lings-only** compose (no drone rebuild); no roach/bane switch — scout counts townhall **instances** + latches (**L5**). On **1-base** Zealot/Adept/Roach ball **or ZvZ enemy Lings roughly as many as ours** (**L27**) **or Queen + nearby drones with &lt;12 own Lings** (**L29**): peel to run-by immediately (even mid mineral-line) — never stay to fight a defended main / equal ling army / under-manned Queen+drone ball. Spy enemy **Roach Warren** → **immediate** `roach_transition` (**L30**). Run-by: **2 tip** on **leave-path flanks** (ling sight of move-out, ≥30 from enemy main — never blend tip toward deep rest); **2 tip at enemy natural** (stay alive, scout); **rest** near main (≈28–55 out) **off leave path** (**L15/L16**); dive workers **only after they leave the enemy natural toward us** (**L17**); **Roaches never join run-by** — park on own main ramp when safe, **attack** if home/ramp is raided (**L18**); after **Glial+Burrow+Claws** drop run-by and **full-army push** (**L19**). Source of truth: [`COMBAT_SCENARIOS.md`](src/teacher/COMBAT_SCENARIOS.md). Latched peel **overrides** `home_under_attack` recall (L3). No dive through mid-corridor balls (L12). No per-frame `move` soft-lock at the natural (L11). Tip must not poke ranged ramp (L9). Tip vision of leave: **L14**. Switch eco (`roach_contain` / `roach_transition` / bane). Kernel keeps `ling_runby` until crushed or upgrades done. **Source of truth:** [`src/teacher/COMBAT_SCENARIOS.md`](src/teacher/COMBAT_SCENARIOS.md) + named tests. |
 | **Pre-expand drone pause** | Do not keep making drones past ~12 until the natural is started — bank for the Hatch. |
 | **Expand before warren** | No Roach Warren until the natural is *started* **and** drones hit **`EXPAND_SATURATE_DRONES` (20)**. Lookahead must not jump to warren off a 1-base or mid-saturate drone count. |
 | **Expand → minerals only** | Expand primary: **0 gas workers**. |

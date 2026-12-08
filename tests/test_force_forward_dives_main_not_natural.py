@@ -9,6 +9,7 @@ from sc2.position import Point2
 from src.agent.commands import Command, CommandType
 from src.runtime.stub_combat_controller import (
     StubCombatController,
+    force_forward_dive_floor,
     select_objective_focus,
     select_worker_harass_focus,
 )
@@ -228,11 +229,127 @@ def test_force_forward_kills_enemy_lings_before_drones():
     assert attacked_drone == 0, "must not peel onto drones while enemy lings live"
 
 
+def test_force_forward_kills_marines_before_scvs():
+    """L31: TvZ dive — finish Marines; do not peel onto SCVs mid-trade."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    own = [_ling(tag=i, x=98.0 + (i % 2), y=99.0) for i in range(1, 7)]
+    marines = []
+    for i in range(3):
+        m = _unit(
+            tag=30 + i,
+            type_id=UnitTypeId.MARINE,
+            x=101.0 + (i % 2),
+            y=100.0,
+        )
+        m.ground_dps = 9.8
+        m.ground_range = 5.0
+        m.health = 45.0
+        m.health_max = 45.0
+        marines.append(m)
+    scvs = [
+        _unit(
+            tag=60 + i,
+            type_id=UnitTypeId.SCV,
+            x=104.0,
+            y=100.0 + 0.5 * i,
+            worker=True,
+        )
+        for i in range(4)
+    ]
+    bot = _bot(own, marines + scvs, home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    attacked_marine = 0
+    attacked_scv = 0
+    for u in own:
+        assert u.attack.called, "pack in contact must attack, not idle"
+        tgt = u.attack.call_args[0][0]
+        if tgt in marines:
+            attacked_marine += 1
+        if tgt in scvs:
+            attacked_scv += 1
+    assert attacked_marine >= 1, "must hard-target Marines"
+    assert attacked_scv == 0, "must not peel onto SCVs while Marines live"
+
+
+def test_force_forward_holds_until_six_lings():
+    """L32: fewer than 6 divers → form up at home, do not trickle onto SCVs."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    lings = [_ling(tag=i, x=40.0 + i, y=40.0) for i in range(1, 3)]
+    scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
+    bot = _bot(lings, [scv], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    for u in lings:
+        assert u.move.called, "must form up, not dive with 2"
+        assert not u.attack.called
+        dest = u.move.call_args[0][0]
+        # Own ramp / home — not the enemy main.
+        assert float(dest.distance_to(main)) > 50.0
+    assert ctrl._holding_for_wave is True
+
+
+def test_force_forward_floor_scales_with_enemy_combat():
+    """L32: visible combat raises the dive floor above 6."""
+    marines = [
+        _unit(tag=30 + i, type_id=UnitTypeId.MARINE, x=101.0, y=100.0)
+        for i in range(8)
+    ]
+    assert force_forward_dive_floor(marines) == 8
+    assert force_forward_dive_floor([]) == 6
+
+
+def test_force_forward_includes_banelings_in_dive():
+    """Banelings join force_forward — do not park them while 2 lings trickle."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    lings = [_ling(tag=i, x=55.0 + i, y=55.0) for i in range(1, 3)]
+    banes = [
+        _unit(tag=20 + i, type_id=UnitTypeId.BANELING, x=56.0 + i, y=56.0)
+        for i in range(6)
+    ]
+    scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
+    bot = _bot(lings + banes, [scv], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    for u in banes:
+        assert u.move.called or u.attack.called, "banelings must leave with the dive"
+        if u.move.called and not u.attack.called:
+            dest = u.move.call_args[0][0]
+            assert float(dest.x) == 100.0 and float(dest.y) == 100.0
+
+
 def test_force_forward_avoids_zealot_does_not_hard_fight():
     """Zealot on the line: kite / leave — do not hard-commit into the Zealot."""
     home = Point2((10.0, 10.0))
     main = Point2((100.0, 100.0))
-    lings = [_ling(tag=i, x=103.0, y=100.0) for i in range(1, 5)]
+    lings = [_ling(tag=i, x=103.0, y=100.0) for i in range(1, 7)]
     zealot = _unit(tag=91, type_id=UnitTypeId.ZEALOT, x=100.0, y=100.0)
     # Probe standing next to the Zealot — not a safe harass target.
     probe = _unit(tag=92, type_id=UnitTypeId.PROBE, x=101.0, y=100.0, worker=True)

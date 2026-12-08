@@ -100,5 +100,14 @@ minerals are stranded (>500).
 **Never wait for buildings to finish.** Pending Hatch / Warren / Lair / research
 counts as milestone progress once actually started in game.
 
+**Never place buildings on mineral or gas paths.** Pool / Baneling Nest / Roach
+Warren / Evo Chamber (and any other hatch-local tech) must not sit between the
+Hatchery and the mineral line **or** between the Hatchery and a geyser — both
+block drone paths and tank income. Executor: `blocks_base_worker_paths` +
+`perimeter_building_anchor` / filtered pool-ring placement in
+[`executor.py`](executor.py). Do **not** place the pool on the hatch↔gas
+corridor. Regression: `tests/test_teacher_pool_placement.py`,
+`tests/test_build_placement_retries.py`.
+
 **Warren-before-expand:** phase lock + immediate-next lookahead only. Expand
 primary forces gas=0 and pauses drones at 12 until 300 minerals.

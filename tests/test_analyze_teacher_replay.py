@@ -8,6 +8,7 @@ from typing import Dict, Optional
 from tools.analyze_teacher_replay import (
     Engagement,
     Sample,
+    baneling_morph_stall_seconds,
     bank_skew_seconds,
     build_engagements,
     contact_active,
@@ -216,6 +217,49 @@ def test_missing_gas_tech_flag():
     assert "missing_gas_tech" in missing_midgame_tech(samples)
     flags = diagnose_game(samples, [])
     assert "missing_gas_tech" in flags
+
+
+def test_baneling_morph_stall_flag():
+    """Nest + morph bank + army, zero Banelings → baneling_morph_stall."""
+    samples = [
+        _sample(
+            280.0 + i,
+            own=24,
+            minerals=80,
+            vespene=200,
+            structures={
+                "HATCHERY": 2,
+                "SPAWNINGPOOL": 1,
+                "EXTRACTOR": 2,
+                "BANELINGNEST": 1,
+            },
+            own_comp={"ZERGLING": 24},
+        )
+        for i in range(0, 60, 5)
+    ]
+    assert baneling_morph_stall_seconds(samples) >= 45.0
+    assert "baneling_morph_stall" in missing_midgame_tech(samples)
+    flags = diagnose_game(samples, [])
+    assert "baneling_morph_stall" in flags
+    # Banelings appearing clears the stall.
+    samples_ok = [
+        _sample(
+            280.0 + i,
+            own=24,
+            minerals=80,
+            vespene=200,
+            structures={
+                "HATCHERY": 2,
+                "SPAWNINGPOOL": 1,
+                "EXTRACTOR": 2,
+                "BANELINGNEST": 1,
+            },
+            own_comp={"ZERGLING": 16, "BANELING": 8},
+        )
+        for i in range(0, 60, 5)
+    ]
+    assert baneling_morph_stall_seconds(samples_ok) == 0.0
+    assert "baneling_morph_stall" not in missing_midgame_tech(samples_ok)
 
 
 def test_worker_is_unproductive_counts_movers_not_gatherers():

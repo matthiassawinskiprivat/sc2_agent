@@ -3,8 +3,9 @@
 # 2) Spawning Pool immediately after extractor is started
 # 3) 3 drones on gas → bank 100 → Metabolic Boost ASAP
 # 4) First Overlord once pool is started; then Lings (no hard cap)
-# 5) First Lings dive the enemy MAIN for workers (force_forward); attack
-#    drones as soon as any ling reaches them (do not wait for the pack).
+# 5) Pool ≥6 Lings, then dive the enemy MAIN for workers (force_forward);
+#    attack drones as soon as any ling reaches them (do not wait for the pack
+#    centroid — but never leave home with a 1–2 ling tip).
 # 6) Enemy expanded (FE) → stay on the ling flood (no roach/bane switch).
 #    Attack with **all** Lings (no tip-2); compose Lings only (no drone
 #    rebuild/saturate); spend minerals on own expand + Queens + more Lings.
@@ -160,13 +161,13 @@ goals:
         SPAWNINGPOOL: 1
     priority: 14
 
-  # First lings: ATTACK gate — planner dives MAIN until Zealot/Adept, then
-  # tip/3rd run-by peel (combat never fights Zealots head-on).
+  # First attack: pool ≥6 Lings (L32), then dive MAIN until Zealot/Adept,
+  # then tip/3rd run-by peel (combat never fights Zealots head-on).
   - id: early_expo_scout
     type: attack_main
     after:
       ready:
-        ZERGLING: 1
+        ZERGLING: 6
     priority: 45
 
   # After the timing wave is out (≥12 Lings): rebuild drones so a failed
