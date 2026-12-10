@@ -80,6 +80,22 @@ _STRUCTURES = {
     "SPORECRAWLER",
 }
 
+# E8: stock tech that must be rebuilt when destroyed (HAVE gaps reopen).
+# Missing these beats RESEARCH / army macros — extractors / Hatch are not here.
+CORE_TECH_REBUILD = frozenset(
+    {
+        "SPAWNINGPOOL",
+        "ROACHWARREN",
+        "BANELINGNEST",
+        "LAIR",
+        "HYDRALISKDEN",
+        "EVOLUTIONCHAMBER",
+    }
+)
+
+# Priority band for missing CORE_TECH_REBUILD (below inject/OL speed YAML).
+_CORE_TECH_REBUILD_PRIORITY = 4
+
 # TRAIN from larva / hatch (not BUILD).
 _TRAIN_FROM_LARVA = {
     "DRONE",
@@ -93,13 +109,12 @@ _TRAIN_FROM_LARVA = {
     "INFESTOR",
     "SWARMHOST",
     "VIPER",
-    "OVERSEER",
 }
 
 _TRAIN_FROM_HATCH = {"QUEEN"}
 
-# Morph from another unit (Zergling → Baneling), not larva.
-_MORPH_FROM_UNIT = {"BANELING"}
+# Morph from another unit (Zergling → Baneling, Overlord → Overseer).
+_MORPH_FROM_UNIT = {"BANELING", "OVERSEER"}
 
 
 def _parse_goal(raw: Mapping[str, Any]) -> Goal:
@@ -212,6 +227,32 @@ def _goal_target_count(world: WorldState, goal: Goal) -> int:
         return base
     if src in ("HATCHERY", "BASE", "TOWNHALL"):
         return max(base, _base_count(world))
+    # Anti-air HAVE: scale Hydras to visible enemy air (ling_rush).
+    if src in ("ENEMY_AIR", "AIR", "ENEMY_AIR_ARMY"):
+        from src.teacher.composition import hydra_target_vs_air
+
+        return max(
+            base,
+            int(
+                hydra_target_vs_air(
+                    world.enemy_army_counts or {},
+                    enemy_air=bool(getattr(world, "enemy_air", False)),
+                )
+            ),
+        )
+    # L43 detection: scale Overseers to cloaked / burrowed (1 per 5).
+    if src in ("ENEMY_CLOAKED", "CLOAKED", "ENEMY_CLOAK", "DETECTION"):
+        from src.teacher.composition import overseer_target_vs_cloak
+
+        return max(
+            base,
+            int(
+                overseer_target_vs_cloak(
+                    int(getattr(world, "enemy_cloaked_count", 0) or 0),
+                    enemy_cloak=bool(getattr(world, "enemy_cloak", False)),
+                )
+            ),
+        )
     return max(base, world.total(src))
 
 
@@ -242,6 +283,15 @@ def _gap_for_goal(world: WorldState, goal: Goal) -> Optional[Gap]:
         if have >= target:
             return None
         deficit = target - have
+        # SC2 supply ceiling: do not keep training Overlords once cap is 200
+        # (pending cocoons count as reserved headroom).
+        if goal.unit == "OVERLORD":
+            from src.teacher.supply import overlord_cap_headroom
+
+            headroom = int(overlord_cap_headroom(world))
+            if headroom <= 0:
+                return None
+            deficit = min(int(deficit), headroom)
         if goal.unit in _STRUCTURES:
             kind = "BUILD"
         elif goal.unit in _MORPH_FROM_UNIT:
@@ -251,12 +301,34 @@ def _gap_for_goal(world: WorldState, goal: Goal) -> Optional[Gap]:
         else:
             # Default: treat unknown as train (army) unless name looks like building.
             kind = "BUILD" if "WARREN" in goal.unit or goal.unit.endswith("DEN") else "TRAIN"
+        priority = int(goal.priority)
+        # E8: destroyed core tech must win over Glial / army / dual-gas.
+        # Only boost when midgame evidence says the building should already
+        # exist (Lair / army bodies) — or always for Spawning Pool (opening).
+        # Never-built warren mid-saturate keeps YAML priority so phase lock
+        # can prefer drones over a prio-4 warren that enforce_roach strips.
+        if (
+            goal.unit in CORE_TECH_REBUILD
+            and kind == "BUILD"
+            and int(world.ready(goal.unit) or 0) < 1
+            and int(world.total(goal.unit) or 0) < 1
+        ):
+            midgame = (
+                goal.unit == "SPAWNINGPOOL"
+                or int(world.ready("LAIR") or 0) >= 1
+                or int(world.ready("HIVE") or 0) >= 1
+                or int(world.ready("ROACH") or 0) >= 1
+                or int(world.ready("BANELING") or 0) >= 1
+                or int(world.ready("HYDRALISK") or 0) >= 1
+            )
+            if midgame:
+                priority = min(priority, _CORE_TECH_REBUILD_PRIORITY)
         return Gap(
             goal_id=goal.id,
             kind=kind,
             unit=goal.unit,
             deficit=deficit,
-            priority=goal.priority,
+            priority=priority,
             reason=f"Have({goal.unit}) {have}/{target}",
         )
 
@@ -344,18 +416,45 @@ def _gap_for_goal(world: WorldState, goal: Goal) -> Optional[Gap]:
         if chosen is None:
             return None
         deficit = compose_deficit(world, chosen)
+        if deficit <= 0:
+            return None
         if chosen in _MORPH_FROM_UNIT:
             kind = "MORPH"
         else:
             kind = "TRAIN"
+        priority = int(goal.priority)
+        # E5/E7: stranded mineral bank + spendable larva → army beats OL-speed
+        # RESEARCH / Queens (ling_rush has no economy pipeline). Require 2-base
+        # + ≥800 minerals so early natural expand (400 minerals / 1-base) is
+        # not stolen by compose.
+        th = int(world.townhall_count or 0)
+        if th <= 0:
+            th = int(world.total("HATCHERY") or 0) + int(
+                world.ready("LAIR") or 0
+            ) + int(world.ready("HIVE") or 0)
+        if (
+            th >= 2
+            and int(world.larva or 0) > 0
+            and int(world.supply_left or 0) >= 2
+            and int(world.minerals or 0) >= 800
+        ):
+            # L44: do not let mineral-dump ling compose beat Hydra AA HAVE.
+            steal_aa = (
+                bool(getattr(world, "enemy_air", False))
+                and int(world.ready("HYDRALISKDEN") or 0) >= 1
+                and str(chosen).upper() != "HYDRALISK"
+            )
+            if not steal_aa:
+                priority = min(priority, 5)
         return Gap(
             goal_id=goal.id,
             kind=kind,
             unit=chosen,
             deficit=deficit,
-            priority=goal.priority,
+            priority=priority,
             reason=(
                 f"compose→{chosen} vs={dict(world.enemy_army_counts or {})}"
+                f"{' bank_spend' if priority != int(goal.priority) else ''}"
             ),
         )
 
@@ -378,17 +477,28 @@ def _gap_for_goal(world: WorldState, goal: Goal) -> Optional[Gap]:
         if free <= 0:
             return None
         # One hatch at a time — executor / pending already gate double-queues.
+        # E5: on 2+ bases, while larva can spend, demote bank expand so
+        # compose / queens win. Never demote the first natural (1-base) —
+        # queens / compose must not steal the expand-before-warren phase lock.
+        priority = int(goal.priority)
+        larva = int(world.larva or 0)
+        minerals = int(world.minerals or 0)
+        th = int(world.townhall_count or 0)
+        if th >= 2 and larva > 0 and minerals >= 50:
+            # Worse than army compose (14) / drone rebuild (13) / queens (13).
+            priority = max(priority, 40)
         return Gap(
             goal_id=goal.id,
             kind="EXPAND",
             unit="HATCHERY",
             deficit=free,
-            priority=goal.priority,
+            priority=priority,
             reason=(
                 f"expand_map free={free} "
                 f"slots={world.expansion_slots} "
                 f"enemy={world.enemy_expansion_slots} "
                 f"own={world.townhall_count}"
+                f"{' larva_spend' if priority != int(goal.priority) else ''}"
             ),
         )
 

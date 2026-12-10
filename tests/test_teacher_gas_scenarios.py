@@ -18,6 +18,7 @@ from src.teacher.bo_phase import RoachTransitionPhase, roach_transition_phase
 from src.teacher.economy_planner import (
     MacroPreference,
     plan_economy,
+    plan_economy_for_strategy,
 )
 from src.teacher.executor import TeacherExecutor
 from src.teacher.gas_policy import WORKERS_PER_EXTRACTOR, gas_worker_cap
@@ -459,3 +460,256 @@ def test_g14_mineral_bank_latch_keeps_second_extractor():
     assert _phase_max_extractors(dipped, ROACH_TRANSITION_PIPELINE) == 2
     intent = plan_economy(dipped, ROACH_TRANSITION_PIPELINE, army_tech_ready=True)
     assert intent.want_extractor is True
+
+
+def test_g19_critical_drones_force_zero_gas_even_after_warren():
+    """G19: militia leftovers must mine minerals — warren fill must not win."""
+    from src.teacher.bo_phase import saturate_gas_workers
+
+    world = WorldState(
+        minerals=25,
+        vespene=80,
+        larva=3,
+        supply_left=20,
+        unit_counts={"DRONE": 4, "QUEEN": 2, "ROACH": 0},
+        structure_counts={
+            "HATCHERY": 2,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+            "ROACHWARREN": 1,
+        },
+        townhall_count=2,
+    )
+    assert saturate_gas_workers(world) == 0
+    intent = plan_economy(
+        world, ROACH_TRANSITION_PIPELINE, army_tech_ready=True, alternate_tick=0
+    )
+    assert intent.gas_workers == 0
+    assert intent.want_extractor is False
+
+
+def test_g15_saturate_gas_fills_all_ready_extractors():
+    """G15: do not hard-cap gas seats at 2 extractors when 3+ are ready."""
+    from src.teacher.bo_phase import saturate_gas_workers
+
+    world = WorldState(
+        minerals=900,
+        vespene=100,
+        unit_counts={"DRONE": 40, "ROACH": 25, "QUEEN": 3},
+        structure_counts={
+            "HATCHERY": 3,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 3,
+            "ROACHWARREN": 1,
+            "LAIR": 1,
+        },
+        townhall_count=3,
+    )
+    assert saturate_gas_workers(world) == 9
+
+
+def test_g15_phase_max_scales_extractors_with_bases():
+    """G15: after Lair + bank, max extractors grows with bases (2 per Hatch)."""
+    from src.teacher.economy_planner import _phase_max_extractors
+    from src.teacher.milestones import ROACH_CONTAIN_PIPELINE
+
+    world = WorldState(
+        minerals=800,
+        vespene=150,
+        unit_counts={"DRONE": 50, "ROACH": 30, "QUEEN": 3},
+        structure_counts={
+            "HATCHERY": 3,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 3,
+            "ROACHWARREN": 1,
+            "LAIR": 1,
+        },
+        townhall_count=3,
+        mineral_bank_gas_latched=True,
+    )
+    assert _phase_max_extractors(world, ROACH_CONTAIN_PIPELINE) == 6
+    intent = plan_economy(world, ROACH_CONTAIN_PIPELINE, army_tech_ready=True)
+    assert intent.gas_workers >= 9
+    assert intent.want_extractor is True
+
+
+def test_bank_expand_when_saturated_with_mineral_bank():
+    """E1/E5: stranded minerals + no larva → EXPAND_BANK (no 3-Hatch ceiling)."""
+    from src.teacher.milestones import ROACH_TRANSITION_PIPELINE
+
+    world = WorldState(
+        minerals=800,
+        vespene=200,
+        larva=0,  # E7: with larva, army wins — expand only when larva-starved
+        supply_left=40,
+        unit_counts={"DRONE": 38, "ROACH": 25, "QUEEN": 2},
+        structure_counts={
+            "HATCHERY": 2,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 2,
+            "ROACHWARREN": 1,
+            "LAIR": 1,
+        },
+        townhall_count=2,
+        upgrades={"GLIALRECONSTITUTION", "BURROW", "TUNNELINGCLAWS"},
+        expansion_slots=8,
+        enemy_expansion_slots=2,
+    )
+    # drone_cap at 2 bases / 2 ext = 16*2+6 = 38
+    intent = plan_economy(world, ROACH_TRANSITION_PIPELINE, army_tech_ready=True)
+    assert intent.macro_preference == MacroPreference.EXPAND_BANK
+
+
+def test_bane_gas_trio_through_expand():
+    """G16: bane_transition keeps 3 gas drones through nest/expand."""
+    from src.teacher.bo_phase import bane_gas_workers
+
+    world = WorldState(
+        minerals=200,
+        vespene=40,
+        larva=4,
+        supply_left=20,
+        unit_counts={"DRONE": 18, "QUEEN": 1, "ZERGLING": 10},
+        structure_counts={
+            "HATCHERY": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+            "BANELINGNEST": 1,
+        },
+        townhall_count=1,
+    )
+    assert bane_gas_workers(world) == 3
+    intent = plan_economy_for_strategy(world, "bane_transition")
+    assert intent is not None and intent.gas_workers == 3
+
+
+def test_bane_single_gas_until_hooks():
+    """G17: no second geyser until Centrifugal Hooks finishes."""
+    world = WorldState(
+        minerals=600,
+        vespene=100,
+        larva=4,
+        supply_left=30,
+        unit_counts={"DRONE": 20, "QUEEN": 2, "ZERGLING": 24},
+        structure_counts={
+            "HATCHERY": 2,
+            "LAIR": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+            "BANELINGNEST": 1,
+        },
+        townhall_count=2,
+    )
+    intent = plan_economy_for_strategy(world, "bane_transition")
+    assert intent is not None
+    assert intent.want_extractor is False
+    assert intent.gas_workers == 3
+
+
+def test_bane_second_gas_after_hooks():
+    """G18: second geyser unlocks after Hooks."""
+    world = WorldState(
+        minerals=600,
+        vespene=200,
+        larva=6,
+        supply_left=40,
+        unit_counts={"DRONE": 20, "QUEEN": 2, "ZERGLING": 40},
+        structure_counts={
+            "HATCHERY": 2,
+            "LAIR": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+            "BANELINGNEST": 1,
+        },
+        townhall_count=2,
+        upgrades={"CENTRIFICALHOOKS"},
+    )
+    intent = plan_economy_for_strategy(world, "bane_transition")
+    assert intent is not None
+    assert intent.want_extractor is True
+
+
+def test_bane_no_gas_bleed_before_hooks():
+    """G17: executor must not bleed gas bank before Hooks."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from src.agent.commands import Command, CommandType
+
+    async def _bleed_flag() -> bool:
+        ex = TeacherExecutor(mining=MagicMock())
+        ex.mining.step = AsyncMock()
+        ex.combat = MagicMock()
+        ready = MagicMock()
+        ready.exists = True
+        ready.__iter__ = lambda self: iter([object()])
+        ready.__len__ = lambda self: 1
+        group = MagicMock()
+        group.ready = ready
+        bot = MagicMock()
+        bot.workers = []
+        bot.vespene = 1200
+        bot.minerals = 200
+        bot.structures = MagicMock(return_value=group)
+        bot.townhalls = []
+        bot._teacher_strategy = "bane_transition"
+        bot.state = SimpleNamespace(upgrades=set())
+        await ex.apply(
+            bot,
+            None,
+            [Command(command_type=CommandType.MINE_GAS, worker_count=3)],
+        )
+        return bool(getattr(ex, "_gas_bleed_active", False))
+
+    assert asyncio.run(_bleed_flag()) is False
+
+
+def test_executor_long_distance_allow_follows_line_status_not_bank():
+    """LD allow tracks oversat / empty-local — not minerals < 300 alone."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from sc2.position import Point2
+
+    from src.agent.commands import Command, CommandType
+
+    async def _flag(*, minerals: int, workers: int, local_fields: int) -> bool:
+        ex = TeacherExecutor(mining=MagicMock())
+        ex.mining.step = AsyncMock()
+        ex.combat = MagicMock()
+        th = SimpleNamespace(tag=100, position=Point2((0.0, 0.0)))
+        fields = [
+            SimpleNamespace(
+                tag=10 + i,
+                mineral_contents=1200,
+                distance_to=lambda p, _i=i: 5.0,
+            )
+            for i in range(local_fields)
+        ]
+        bot = MagicMock()
+        bot.workers = [MagicMock(tag=1000 + i, is_constructing=False) for i in range(workers)]
+        bot.vespene = 0
+        bot.minerals = minerals
+        bot.townhalls = [th]
+        bot.mineral_field = fields
+        bot.all_units = []
+        bot._gas_worker_quota = 0
+        empty = MagicMock()
+        empty.exists = False
+        empty.ready = empty
+        empty.__iter__ = lambda self: iter([])
+        bot.structures = MagicMock(return_value=empty)
+        await ex.apply(
+            bot,
+            None,
+            [Command(command_type=CommandType.MINE_GAS, worker_count=0)],
+        )
+        return bool(getattr(bot, "_allow_long_distance_mining", False))
+
+    # Underfilled main + low bank must NOT open LD.
+    assert asyncio.run(_flag(minerals=200, workers=10, local_fields=8)) is False
+    # Oversat opens LD even with a Hatch bank.
+    assert asyncio.run(_flag(minerals=800, workers=20, local_fields=8)) is True
+    # Empty local with a Hatch standing → replace / LD bridge.
+    assert asyncio.run(_flag(minerals=200, workers=5, local_fields=0)) is True

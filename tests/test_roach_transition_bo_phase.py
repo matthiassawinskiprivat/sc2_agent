@@ -279,12 +279,157 @@ def test_lair_phase_after_twenty_roaches():
     assert roach_transition_phase(world) == RoachTransitionPhase.LAIR
 
 
+def test_executor_allows_lair_when_warren_started_even_under_drone_cap():
+    """
+    Lair must not stay chat-blocked when drones dip below EXPAND_SATURATE_DRONES
+    after the warren is already started (militia deaths / morph spend).
+    """
+    from src.teacher.bo_phase import (
+        executor_blocks_lair_pre_roach_ball,
+        executor_blocks_warren_pre_saturate,
+    )
+
+    bot = MagicMock()
+    bot._teacher_strategy = "roach_contain"
+    bot.townhalls = [
+        SimpleNamespace(is_ready=True, type_id=UnitTypeId.HATCHERY),
+        SimpleNamespace(is_ready=True, type_id=UnitTypeId.HATCHERY),
+    ]
+    bot.structures = [
+        SimpleNamespace(type_id=UnitTypeId.ROACHWARREN, is_ready=True),
+    ]
+    bot.units = [
+        SimpleNamespace(type_id=UnitTypeId.ROACH, is_ready=True) for _ in range(20)
+    ]
+    bot.workers = [MagicMock() for _ in range(15)]  # under saturate stop
+    bot.already_pending = MagicMock(return_value=0)
+
+    assert executor_blocks_warren_pre_saturate(bot) is False
+    assert executor_blocks_lair_pre_roach_ball(bot) is False
+
+
+def test_executor_still_blocks_warren_before_saturate_without_warren():
+    from src.teacher.bo_phase import executor_blocks_warren_pre_saturate
+
+    bot = MagicMock()
+    bot._teacher_strategy = "roach_transition"
+    bot.townhalls = [
+        SimpleNamespace(is_ready=True, type_id=UnitTypeId.HATCHERY),
+        SimpleNamespace(is_ready=True, type_id=UnitTypeId.HATCHERY),
+    ]
+    bot.structures = []
+    bot.already_pending = MagicMock(return_value=0)
+    bot.workers = [MagicMock() for _ in range(18)]
+    assert executor_blocks_warren_pre_saturate(bot) is True
+
+
+def test_executor_allows_third_when_lair_pending_matches_army_tech():
+    """
+    Regression: planner ARMY_TECH uses pending Lair; executor used to require
+    finished LAIR type_id → every-frame 'Block HATCHERY 3rd' console flood.
+    """
+    from src.teacher.bo_phase import executor_blocks_third_pre_army_tech
+
+    bot = MagicMock()
+    bot._teacher_strategy = "roach_contain"
+    bot.townhalls = [
+        SimpleNamespace(is_ready=True, type_id=UnitTypeId.HATCHERY),
+        SimpleNamespace(is_ready=True, type_id=UnitTypeId.HATCHERY),
+    ]
+    bot.structures = [
+        SimpleNamespace(type_id=UnitTypeId.ROACHWARREN, is_ready=True),
+    ]
+    bot.units = [
+        SimpleNamespace(type_id=UnitTypeId.ROACH, is_ready=True) for _ in range(20)
+    ]
+    bot.already_pending = MagicMock(
+        side_effect=lambda tid: 1 if tid == UnitTypeId.LAIR else 0
+    )
+    assert executor_blocks_third_pre_army_tech(bot) is False
+
+
+def test_executor_counts_burrowed_roaches_for_third_and_lair_gates():
+    from src.teacher.bo_phase import (
+        executor_blocks_lair_pre_roach_ball,
+        executor_blocks_third_pre_army_tech,
+    )
+
+    bot = MagicMock()
+    bot._teacher_strategy = "roach_transition"
+    bot.townhalls = [
+        SimpleNamespace(is_ready=True, type_id=UnitTypeId.HATCHERY),
+        SimpleNamespace(is_ready=True, type_id=UnitTypeId.HATCHERY),
+    ]
+    bot.structures = [
+        SimpleNamespace(type_id=UnitTypeId.ROACHWARREN, is_ready=True),
+        SimpleNamespace(type_id=UnitTypeId.LAIR, is_ready=False),
+    ]
+    bot.units = [
+        SimpleNamespace(type_id=UnitTypeId.ROACHBURROWED, is_ready=True)
+        for _ in range(20)
+    ]
+    bot.already_pending = MagicMock(return_value=0)
+    assert executor_blocks_lair_pre_roach_ball(bot) is False
+    assert executor_blocks_third_pre_army_tech(bot) is False
+
+
+def test_executor_still_blocks_third_before_lair_started():
+    from src.teacher.bo_phase import executor_blocks_third_pre_army_tech
+
+    bot = MagicMock()
+    bot._teacher_strategy = "roach_contain"
+    bot._needs_base_replace = False  # no E4 bypass
+    bot.townhalls = [
+        SimpleNamespace(is_ready=True, type_id=UnitTypeId.HATCHERY),
+        SimpleNamespace(is_ready=True, type_id=UnitTypeId.HATCHERY),
+    ]
+    bot.structures = [
+        SimpleNamespace(type_id=UnitTypeId.ROACHWARREN, is_ready=True),
+    ]
+    bot.units = [
+        SimpleNamespace(type_id=UnitTypeId.ROACH, is_ready=True) for _ in range(20)
+    ]
+    bot.already_pending = MagicMock(return_value=0)
+    assert executor_blocks_third_pre_army_tech(bot) is True
+
+
+@pytest.mark.asyncio
+async def test_third_hatch_block_goes_to_debounced_intent_chat_not_console():
+    """Blocked 3rd Hatch must chat once, not logger.info every frame."""
+    bot = MagicMock()
+    bot._teacher_strategy = "roach_contain"
+    bot._needs_base_replace = False  # no E4 bypass
+    bot._intent_chat = AsyncMock()
+    bot.townhalls = [
+        SimpleNamespace(is_ready=True, type_id=UnitTypeId.HATCHERY),
+        SimpleNamespace(is_ready=True, type_id=UnitTypeId.HATCHERY),
+    ]
+    bot.structures = [
+        SimpleNamespace(type_id=UnitTypeId.ROACHWARREN, is_ready=True),
+    ]
+    bot.units = [
+        SimpleNamespace(type_id=UnitTypeId.ROACH, is_ready=True) for _ in range(20)
+    ]
+    bot.already_pending = MagicMock(return_value=0)
+    bot.state = SimpleNamespace(game_loop=1000)
+    bot.can_afford = MagicMock(return_value=True)
+    bot.expansion_locations_list = [Point2((50.0, 50.0))]
+
+    ex = TeacherExecutor()
+    for _ in range(5):
+        await ex._build_expand(bot)
+
+    bot._intent_chat.assert_awaited_once()
+    assert "block HATCHERY 3rd" in bot._intent_chat.await_args.args[0]
+
+
 @pytest.mark.asyncio
 async def test_executor_blocks_warren_on_live_one_base_even_without_flag():
     bot = MagicMock()
     bot._teacher_strategy = "roach_transition"
     bot._teacher_pre_natural = False  # stale / wrong flag
     bot._max_extractors = 1
+    bot._intent_chat = AsyncMock()
     th = SimpleNamespace(
         position=Point2((10.0, 10.0)), is_ready=True, type_id=UnitTypeId.HATCHERY
     )
@@ -299,6 +444,7 @@ async def test_executor_blocks_warren_on_live_one_base_even_without_flag():
     ex._build_expand = AsyncMock()
     await ex._build(bot, UnitTypeId.ROACHWARREN)
     ex._build_expand.assert_awaited_once()
+    bot._intent_chat.assert_awaited()
 
 
 @pytest.mark.asyncio

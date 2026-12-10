@@ -51,6 +51,37 @@ _OL_AIR_THREAT_NAMES = frozenset(
     }
 )
 
+# Combat / harass air that beats pure Zerglings → latch anti-air tech (Hydras).
+_ENEMY_AIR_UNIT_NAMES = frozenset(
+    {
+        *_OL_AIR_THREAT_NAMES,
+        "ORACLE",
+        "BANSHEE",
+        "BROODLORD",
+        "BROODLORDMP",
+        "INTERCEPTOR",
+        "RAVEN",
+        "MEDIVAC",
+        "WARPPRISM",
+        "WARPPRISMPHASING",
+        "OVERLORDTRANSPORT",
+        "OVERSEER",
+    }
+)
+
+# Air production — latch early so Lair / Hydra Den start before the flock lands.
+_ENEMY_AIR_TECH_STRUCTURES = frozenset(
+    {
+        "STARPORT",
+        "STARPORTFLYING",
+        "STARGATE",
+        "SPIRE",
+        "GREATERSPIRE",
+        "FLEETBEACON",
+        "FUSIONCORE",
+    }
+)
+
 # ~1 minute of game time (python-sc2: time ≈ game_loop / 22.4).
 NATURAL_CHECK_INTERVAL_LOOPS = 1344
 
@@ -59,7 +90,7 @@ _ENEMY_MAIN_CLEAR_RADIUS = 20.0
 _OWN_BASE_EXCLUDE_RADIUS = 15.0
 _EXPANSION_CHECK_RADIUS = 12.0
 # Must be inside unit vision of the start (~9–11) so FoW cannot "clear" a
-# living Nexus while the tip sits 20+ tiles out and then mop expos (L22).
+# living Nexus while the tip sits 20+ tiles out and then mop (L22 latch).
 _PACK_NEAR_ENEMY_MAIN = 12.0
 # Skip degenerate midpoints between near-neighbor expansions (L23).
 _MIN_INTER_EXPANSION_SPAN = 18.0
@@ -68,6 +99,11 @@ _MIN_INTER_EXPANSION_SPAN = 18.0
 OL_GROUND_AA_MARGIN = 2.5
 # React once a ground AA unit is this close (even if not yet in range).
 OL_GROUND_AA_DETECT = 12.0
+# L43: Overseers follow the army but stay outside AA (+ margin).
+_OVERSEER_ARMY_FOLLOW_RADIUS = 8.0
+_OVERSEER_ARMY_BEHIND = 3.0
+_OVERSEER_AA_MARGIN = 2.5
+_OVERSEER_AA_DETECT = 14.0
 
 # Fallback air ranges when Unit.air_range is missing (unit tests / fog).
 _GROUND_AA_RANGE_FALLBACK: dict = {
@@ -97,6 +133,18 @@ class ScoutBlackboard:
     enemy_walled: bool = False
     enemy_expanded: bool = False
     enemy_ol_air_threat: bool = False
+    # Latched when enemy air units or air tech (Starport / Stargate / Spire)
+    # are seen — ling_rush opens Lair → Hydra Den on a mineral bank.
+    enemy_air: bool = False
+    # Latched when Dark Templar or Dark Shrine is seen (subset of cloak).
+    enemy_dark_templar: bool = False
+    # Latched when any cloaked / burrowed threat is seen — Overseers + OL speed
+    # (L43). Peak visible cloaked count drives Overseer target (1 per 5).
+    enemy_cloak: bool = False
+    enemy_cloaked_count: int = 0
+    # Latched when Siege Tank (mobile or sieged) is seen — OL speed + hold ring
+    # / dive-on-unsiege micro (L49–L52).
+    enemy_siege_tanks: bool = False
     # Latched when combat reports a collapsed ling wave (tech switch).
     army_crushed: bool = False
     # Latched once the Roach attack gate opens (contain ≥40 / supply-block /
@@ -215,6 +263,30 @@ def update_scout_from_bot(scout: ScoutBlackboard, bot: Any) -> ScoutBlackboard:
 
     scout.enemy_ol_air_threat = _enemy_has_ol_air_threat(bot)
     scout.enemy_army_counts = _count_enemy_army(bot)
+    if not scout.enemy_air and _enemy_has_air_presence(
+        bot, visible, scout.enemy_army_counts
+    ):
+        scout.enemy_air = True
+    if not scout.enemy_dark_templar and _enemy_has_dark_templar_presence(
+        visible, scout.enemy_army_counts
+    ):
+        scout.enemy_dark_templar = True
+    cloaked_n = _count_enemy_cloaked_units(bot, scout.enemy_army_counts)
+    if cloaked_n > int(scout.enemy_cloaked_count or 0):
+        scout.enemy_cloaked_count = int(cloaked_n)
+    if not scout.enemy_cloak and (
+        scout.enemy_dark_templar
+        or cloaked_n > 0
+        or _enemy_has_cloak_presence(visible, scout.enemy_army_counts, bot)
+    ):
+        scout.enemy_cloak = True
+        # Peak at least 1 once latched (shrine / den with FoW units).
+        if int(scout.enemy_cloaked_count or 0) < 1:
+            scout.enemy_cloaked_count = 1
+    if not scout.enemy_siege_tanks and _enemy_has_siege_tank_presence(
+        scout.enemy_army_counts
+    ):
+        scout.enemy_siege_tanks = True
     # Spy Roach Warren → latch for immediate roach_transition (L30).
     if not scout.enemy_roach_warren and _visible_has_roach_warren(visible):
         scout.enemy_roach_warren = True
@@ -444,10 +516,11 @@ def enemy_forces_ling_retreat(
     True when visible enemy units force the ling wave off workers.
 
     Matches the combat peel + tech-switch contract: any Zealot / Adept, a
-    small Marine ball, Roaches, other hard counters, **ZvZ ling parity**
-    (enemy Lings roughly as many as ours — L27), or a **Queen + nearby
-    drones** with fewer than ~12 own Lings (L29). Used by the army planner
-    (tip / run-by split) and as ``enemy_hard_defense``.
+    small Marine ball, the **first Roach** (L30 — Roach Warren alone is
+    eco-switch only), other hard counters, **ZvZ ling parity** (enemy Lings
+    roughly as many as ours — L27), or a **Queen + nearby drones** with
+    fewer than ~12 own Lings (L29). Used by the army planner (tip / run-by
+    split) and as ``enemy_hard_defense``.
     """
     if not counts:
         return False
@@ -457,7 +530,9 @@ def enemy_forces_ling_retreat(
         return True
     if int(counts.get("MARINE", 0)) >= 3:
         return True
-    if int(counts.get("ROACH", 0)) >= 2:
+    # First Roach peels (L30): warren alone is eco-switch only — do not
+    # require 2 Roaches or the pack keeps diving into the first pair.
+    if int(counts.get("ROACH", 0)) >= 1:
         return True
     if int(counts.get("STALKER", 0)) >= 2:
         return True
@@ -583,6 +658,182 @@ def _enemy_has_ol_air_threat(bot: Any) -> bool:
             name = _unit_type_name(u)
             if name is not None and name in _OL_AIR_THREAT_NAMES:
                 return True
+    return False
+
+
+def _enemy_has_air_presence(
+    bot: Any,
+    visible_structures: Set[str],
+    enemy_army_counts: Mapping[str, int],
+) -> bool:
+    """
+    True when the opponent has air combat/harass or air production tech.
+
+    Sticky latch on the scout blackboard — any race (T/Z/P).
+    """
+    if visible_structures & _ENEMY_AIR_TECH_STRUCTURES:
+        return True
+    for name, n in (enemy_army_counts or {}).items():
+        if int(n or 0) > 0 and str(name).upper() in _ENEMY_AIR_UNIT_NAMES:
+            return True
+    for group_name in ("enemy_units", "enemy_structures"):
+        group = getattr(bot, group_name, None)
+        if group is None:
+            continue
+        try:
+            units = list(group)
+        except TypeError:
+            continue
+        for u in units:
+            name = _unit_type_name(u)
+            if name is None:
+                continue
+            if name in _ENEMY_AIR_UNIT_NAMES or name in _ENEMY_AIR_TECH_STRUCTURES:
+                return True
+            if group_name == "enemy_units" and bool(
+                getattr(u, "is_flying", False)
+            ) and not bool(getattr(u, "is_structure", False)):
+                # Generic flying combatant (covers renamed / campaign units).
+                if name not in {"OVERLORD", "OBSERVER", "CHANGELING"}:
+                    return True
+    return False
+
+
+_DARK_TEMPLAR_UNIT_NAMES = frozenset(
+    {
+        "DARKTEMPLAR",
+        "DARKTEMPLARBURROWED",
+    }
+)
+_DARK_TEMPLAR_TECH_STRUCTURES = frozenset({"DARKSHRINE"})
+
+# Always-cloaked / detection-needed combat types (visible type id).
+_ALWAYS_CLOAKED_UNIT_NAMES = frozenset(
+    {
+        "DARKTEMPLAR",
+        "DARKTEMPLARBURROWED",
+        "LURKER",
+        "LURKERMP",
+        "LURKERBURROWED",
+        "LURKERMPBURROWED",
+        "LURKEREGG",
+        "LURKERMPEGG",
+    }
+)
+# Tech that implies cloak / burrow detection is required (L43).
+_CLOAK_TECH_STRUCTURES = frozenset(
+    {
+        "DARKSHRINE",
+        "LURKERDEN",
+        "LURKERDENMP",
+        "GHOSTACADEMY",
+    }
+)
+
+_SIEGE_TANK_UNIT_NAMES = frozenset({"SIEGETANK", "SIEGETANKSIEGED"})
+
+
+def _enemy_has_dark_templar_presence(
+    visible_structures: Set[str],
+    enemy_army_counts: Mapping[str, int],
+) -> bool:
+    """True when Dark Templar or Dark Shrine is visible (L43 DT subset)."""
+    if visible_structures & _DARK_TEMPLAR_TECH_STRUCTURES:
+        return True
+    for name, n in (enemy_army_counts or {}).items():
+        if int(n or 0) > 0 and str(name).upper() in _DARK_TEMPLAR_UNIT_NAMES:
+            return True
+    return False
+
+
+def _name_needs_detection(name: str) -> bool:
+    key = str(name or "").upper()
+    if key in _ALWAYS_CLOAKED_UNIT_NAMES:
+        return True
+    # Burrowed combat forms (RoachBurrowed, InfestorBurrowed, …).
+    if key.endswith("BURROWED") and key not in _SCOUT_IGNORE_ENEMY:
+        return True
+    return False
+
+
+def _unit_needs_detection(unit: Any) -> bool:
+    """Live unit cloaked or burrowed (python-sc2 flags) or cloaked type id."""
+    name = _unit_type_name(unit) or ""
+    if _name_needs_detection(name):
+        return True
+    # Use ``is True`` so MagicMock auto-attrs do not fake cloak.
+    if getattr(unit, "is_burrowed", False) is True:
+        return True
+    if getattr(unit, "is_cloaked", False) is True:
+        return True
+    if getattr(unit, "cloak", False) is True:
+        return True
+    return False
+
+
+def _count_enemy_cloaked_units(
+    bot: Any,
+    enemy_army_counts: Mapping[str, int],
+) -> int:
+    """
+    Visible cloaked / burrowed combatants for Overseer scaling (L43).
+
+    Prefers live unit flags; falls back to army-count type names.
+    """
+    n = 0
+    seen_tags: Set[int] = set()
+    group = getattr(bot, "enemy_units", None)
+    if group is not None:
+        try:
+            units = list(group)
+        except TypeError:
+            units = []
+        for u in units:
+            if not _unit_needs_detection(u):
+                continue
+            tag = getattr(u, "tag", None)
+            if tag is not None:
+                try:
+                    tid = int(tag)
+                except (TypeError, ValueError):
+                    tid = None
+                if tid is not None:
+                    if tid in seen_tags:
+                        continue
+                    seen_tags.add(tid)
+            n += 1
+    if n > 0:
+        return n
+    # FoW / no live flags — count cloaked type names from the army snapshot.
+    for name, count in (enemy_army_counts or {}).items():
+        if int(count or 0) > 0 and _name_needs_detection(str(name)):
+            n += int(count)
+    return n
+
+
+def _enemy_has_cloak_presence(
+    visible_structures: Set[str],
+    enemy_army_counts: Mapping[str, int],
+    bot: Any,
+) -> bool:
+    """True when cloaked/burrowed units or cloak/burrow tech is visible (L43)."""
+    if visible_structures & _CLOAK_TECH_STRUCTURES:
+        return True
+    if _count_enemy_cloaked_units(bot, enemy_army_counts) > 0:
+        return True
+    for name, count in (enemy_army_counts or {}).items():
+        if int(count or 0) > 0 and _name_needs_detection(str(name)):
+            return True
+    return False
+
+
+def _enemy_has_siege_tank_presence(
+    enemy_army_counts: Mapping[str, int],
+) -> bool:
+    """True when a Siege Tank (mobile or sieged) is counted (L49 latch)."""
+    for name, n in (enemy_army_counts or {}).items():
+        if int(n or 0) > 0 and str(name).upper() in _SIEGE_TANK_UNIT_NAMES:
+            return True
     return False
 
 
@@ -756,6 +1007,155 @@ def ground_aa_threats_near(
         if dist <= detect_radius + air_r:
             threats.append((u, air_r, dist))
     return threats
+
+
+def aa_threats_near(
+    bot: Any,
+    pos: Any,
+    *,
+    detect_radius: float = _OVERSEER_AA_DETECT,
+    hostiles: Optional[Sequence[Any]] = None,
+) -> List[Tuple[Any, float, float]]:
+    """
+    Any enemy (ground or air) that can shoot air near ``pos`` (L43 Overseers).
+
+    Returns ``(unit, air_range, distance)``.
+    """
+    center = _as_point2(pos)
+    if center is None:
+        return []
+    pool = list(hostiles) if hostiles is not None else _iter_enemy_combatants(bot)
+    threats: List[Tuple[Any, float, float]] = []
+    for u in pool:
+        air_r = _air_attack_range(u)
+        if air_r <= 0.0:
+            continue
+        up = _as_point2(getattr(u, "position", None)) or _as_point2(u)
+        if up is None:
+            continue
+        dist = float(center.distance_to(up))
+        if dist <= float(detect_radius) + air_r:
+            threats.append((u, air_r, dist))
+    return threats
+
+
+def overseer_army_follow_point(
+    army_center: Point2,
+    *,
+    home: Optional[Point2] = None,
+    hostiles: Sequence[Any] = (),
+    follow_radius: float = _OVERSEER_ARMY_FOLLOW_RADIUS,
+    behind: float = _OVERSEER_ARMY_BEHIND,
+    margin: float = _OVERSEER_AA_MARGIN,
+) -> Point2:
+    """
+    L43: park with the army, slightly behind toward home, outside AA range.
+
+    Samples a small ring around the follow anchor; prefers the point closest
+    to the army that clears every AA weapon + ``margin``. Falls back to the
+    behind-army anchor when no AA is nearby or no safe sample exists.
+    """
+    from sc2.position import Point2 as _P2
+
+    if not isinstance(army_center, _P2):
+        army_center = _P2((float(army_center[0]), float(army_center[1])))
+    anchor = army_center
+    if isinstance(home, _P2):
+        dx = float(home.x) - float(army_center.x)
+        dy = float(home.y) - float(army_center.y)
+        length = (dx * dx + dy * dy) ** 0.5
+        if length > 1e-3:
+            anchor = _P2(
+                (
+                    float(army_center.x) + dx / length * float(behind),
+                    float(army_center.y) + dy / length * float(behind),
+                )
+            )
+
+    threats: List[Tuple[Any, float, float]] = []
+    for u in hostiles:
+        air_r = _air_attack_range(u)
+        if air_r <= 0.0:
+            continue
+        up = _as_point2(getattr(u, "position", None)) or _as_point2(u)
+        if up is None:
+            continue
+        dist = float(anchor.distance_to(up))
+        if dist <= float(_OVERSEER_AA_DETECT) + air_r:
+            threats.append((u, air_r, dist))
+    if not threats:
+        return anchor
+
+    best: Optional[Point2] = None
+    best_key: Optional[Tuple[float, float]] = None
+    # Prefer near army; among safe points, farthest from nearest AA.
+    for radius in (2.0, 4.0, 6.0, 8.0, float(follow_radius)):
+        for i in range(16):
+            ang = (2.0 * math.pi * i) / 16.0
+            cand = _P2(
+                (
+                    float(anchor.x) + radius * math.cos(ang),
+                    float(anchor.y) + radius * math.sin(ang),
+                )
+            )
+            if float(cand.distance_to(army_center)) > float(follow_radius) + 1e-6:
+                continue
+            if not _is_safe_from_threats(cand, threats, margin=float(margin)):
+                continue
+            threat_ds = []
+            for u, _, _ in threats:
+                up = _as_point2(getattr(u, "position", None)) or _as_point2(u)
+                if up is not None:
+                    threat_ds.append(float(cand.distance_to(up)))
+            min_threat = min(threat_ds) if threat_ds else 0.0
+            key = (float(cand.distance_to(army_center)), -min_threat)
+            if best_key is None or key < best_key:
+                best_key = key
+                best = cand
+        if best is not None:
+            break
+    if best is not None:
+        return best
+
+    # No safe ring sample — kite away from nearest AA past its range, then
+    # clamp back toward the army so we do not abandon the pack.
+    nearest = min(threats, key=lambda t: t[2])
+    threat_u, air_r, _ = nearest
+    threat_pos = _as_point2(getattr(threat_u, "position", None)) or _as_point2(
+        threat_u
+    )
+    if threat_pos is None:
+        return anchor
+    dx = float(anchor.x) - float(threat_pos.x)
+    dy = float(anchor.y) - float(threat_pos.y)
+    length = (dx * dx + dy * dy) ** 0.5
+    need = float(air_r) + float(margin) + 0.5
+    if length < 1e-3:
+        if isinstance(home, _P2):
+            dx = float(home.x) - float(anchor.x)
+            dy = float(home.y) - float(anchor.y)
+            length = (dx * dx + dy * dy) ** 0.5
+        if length < 1e-3:
+            return anchor
+    flee = _P2(
+        (
+            float(threat_pos.x) + dx / length * need,
+            float(threat_pos.y) + dy / length * need,
+        )
+    )
+    if float(flee.distance_to(army_center)) <= float(follow_radius):
+        return flee
+    fdx = float(flee.x) - float(army_center.x)
+    fdy = float(flee.y) - float(army_center.y)
+    fl = (fdx * fdx + fdy * fdy) ** 0.5
+    if fl < 1e-3:
+        return army_center
+    return _P2(
+        (
+            float(army_center.x) + fdx / fl * float(follow_radius),
+            float(army_center.y) + fdy / fl * float(follow_radius),
+        )
+    )
 
 
 def _is_safe_from_threats(
@@ -1319,7 +1719,7 @@ def hidden_base_search_waypoints(
     reserved: Optional[Set[Tuple[int, int]]] = None,
 ) -> List[Any]:
     """
-    Sweep queue after the enemy main falls (L22/L23).
+    Sweep queue after townhalls fall / mop latch (L22 latch / L23).
 
     Order:
     1. Unchecked enemy expansions **including the enemy main** (natural first,
@@ -1437,6 +1837,10 @@ def _terrain_height(bot: Any, pos: Any) -> Optional[float]:
 NATURAL_PERCH_MIN_DIST = 9.0
 _NATURAL_PERCH_MAX_DIST = 18.0
 _NATURAL_PERCH_WIDE_DIST = 32.0
+# Never perch inside Adept / Stalker / Queen reach of the enemy *main*.
+# Nearest-ring cliffs on the main-facing side of the natural used to win and
+# die instantly (Torches Protoss Rush first-OL).
+NATURAL_PERCH_MAIN_MIN_DIST = 22.0
 # Ramp side walls are unpathable too — never park on the main↔natural ramp.
 _NATURAL_PERCH_RAMP_CLEARANCE = 6.0
 # Re-search interval when only the soft (pathable) fallback was found.
@@ -1533,13 +1937,20 @@ def _enemy_ramp_points(bot: Any) -> List[Any]:
 def is_safe_natural_perch(bot: Any, perch: Any, natural: Any) -> bool:
     """
     True when ``perch`` is terrain-unpathable, clear of the expansion
-    (townhall / minerals / geysers / buildings) and off the enemy main ramp.
+    (townhall / minerals / geysers / buildings), off the enemy main ramp,
+    and far enough from the enemy main that ground AA cannot snipe it.
     """
     p = _as_point2(perch)
     n = _as_point2(natural)
     if p is None or n is None:
         return False
     if float(p.distance_to(n)) + 1e-6 < NATURAL_PERCH_MIN_DIST:
+        return False
+    enemy_main = _enemy_start_point(bot)
+    if (
+        enemy_main is not None
+        and float(p.distance_to(enemy_main)) + 1e-6 < NATURAL_PERCH_MAIN_MIN_DIST
+    ):
         return False
     if _is_pathable(bot, p) is not False:
         return False
@@ -1562,7 +1973,10 @@ def _search_natural_perch(
     blockers: Sequence[Tuple[Any, float]],
     ramp_points: Sequence[Any],
 ):
-    """Closest terrain-unpathable cell in ``[NATURAL_PERCH_MIN_DIST, max_dist]``."""
+    """
+    Closest terrain-unpathable cell in ``[NATURAL_PERCH_MIN_DIST, max_dist]``
+    that also clears ``NATURAL_PERCH_MAIN_MIN_DIST`` from the enemy main.
+    """
     from sc2.position import Point2
 
     r_max = int(math.ceil(max_dist))
@@ -1575,6 +1989,12 @@ def _search_natural_perch(
             d = float(cand.distance_to(natural))
             if d + 1e-6 < NATURAL_PERCH_MIN_DIST or d - 1e-6 > max_dist:
                 continue
+            if enemy_main is not None:
+                d_main = float(cand.distance_to(enemy_main))
+                if d_main + 1e-6 < NATURAL_PERCH_MAIN_MIN_DIST:
+                    continue
+            else:
+                d_main = 0.0
             if _is_pathable(bot, cand) is not False:
                 continue
             if not _in_playable_area(bot, cand):
@@ -1586,11 +2006,9 @@ def _search_natural_perch(
                 for rp in ramp_points
             ):
                 continue
-            # Nearest ring first; within a ring, the side away from the enemy
-            # main (their army walks out of the main toward the natural).
-            away = (
-                -float(cand.distance_to(enemy_main)) if enemy_main is not None else 0.0
-            )
+            # Nearest ring first among main-safe cells; within a ring, the
+            # side away from the enemy main (army walks main → natural).
+            away = -d_main
             key = (math.floor(d), away, d)
             if best is None or key < best[0]:
                 best = (key, cand)
@@ -1627,31 +2045,45 @@ def _pick_unpathable_natural_perch(
 
 
 def _soft_natural_perch(natural: Any, *, enemy_main: Any = None, own: Any = None):
-    """Pathing-free fallback: a point well off the expansion, toward home."""
+    """Pathing-free fallback: off the expansion, toward home, clear of the main."""
     from sc2.position import Point2
 
     off = NATURAL_PERCH_MIN_DIST + 3.0
     if own is not None and float(natural.distance_to(own)) > 1e-3:
-        return natural.towards(own, off)
-    if enemy_main is not None and float(natural.distance_to(enemy_main)) > 1e-3:
-        return natural.towards(enemy_main, -off)
-    return Point2((float(natural.x) + off, float(natural.y)))
+        cand = natural.towards(own, off)
+    elif enemy_main is not None and float(natural.distance_to(enemy_main)) > 1e-3:
+        cand = natural.towards(enemy_main, -off)
+    else:
+        cand = Point2((float(natural.x) + off, float(natural.y)))
+
+    if enemy_main is not None:
+        d_main = float(cand.distance_to(enemy_main))
+        if d_main + 1e-6 < NATURAL_PERCH_MAIN_MIN_DIST:
+            # Push further away from the main until clearance holds.
+            extra = NATURAL_PERCH_MAIN_MIN_DIST - d_main + 0.5
+            if float(cand.distance_to(enemy_main)) > 1e-3:
+                cand = cand.towards(enemy_main, -extra)
+    return cand
 
 
 def natural_perch_or_fallback(
     bot: Any, natural: Any, perch: Any, *, enemy_main: Any = None, own: Any = None
 ):
-    """Return ``perch`` unless it sits on the expansion; then a soft offset."""
+    """Return ``perch`` unless it sits on the expand / too close to the main."""
     p = _as_point2(perch)
     n = _as_point2(natural)
     if n is None:
-        return p
-    if p is not None and float(p.distance_to(n)) + 1e-6 >= NATURAL_PERCH_MIN_DIST:
         return p
     if own is None:
         own = _own_start_point(bot)
     if enemy_main is None:
         enemy_main = _enemy_start_point(bot)
+    if p is not None and float(p.distance_to(n)) + 1e-6 >= NATURAL_PERCH_MIN_DIST:
+        if (
+            enemy_main is None
+            or float(p.distance_to(enemy_main)) + 1e-6 >= NATURAL_PERCH_MAIN_MIN_DIST
+        ):
+            return p
     return _soft_natural_perch(n, enemy_main=enemy_main, own=own)
 
 
@@ -1697,8 +2129,10 @@ def plan_natural_overlord_scout(bot: Any) -> Optional[NaturalScoutPlan]:
 
     Flow (executor): fly to the natural to look for a Hatch/Nexus/CC, then
     park on nearby terrain-**unpathable** cliff at least
-    ``NATURAL_PERCH_MIN_DIST`` from the expansion center and peek about once a
-    minute. Never sits on the townhall / mineral line / main ramp.
+    ``NATURAL_PERCH_MIN_DIST`` from the expansion center and
+    ``NATURAL_PERCH_MAIN_MIN_DIST`` from the enemy main, and peek about once a
+    minute. Never sits on the townhall / mineral line / main ramp, and never
+    parks on the main-facing side of the natural where ground AA snipes it.
     """
     natural = enemy_natural_location(bot)
     enemy_main = _enemy_start_point(bot)

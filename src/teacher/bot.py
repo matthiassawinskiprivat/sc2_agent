@@ -24,13 +24,17 @@ _COMBAT_REASON_LABELS = {
     "ling_flood_continue_main": "flooding main after FE cleared",
     "ling_runby_split": "run-by (2 scout + off-path pack)",
     "home_under_attack": "defending home",
+    "drone_militia_defend": "drone militia all-in",
+    "bane_tip_scout": "tip scout + home defense",
+    "bane_wave_rebuild": "rebuilding wave at natural",
     "enemy_main_cleared": "mopping up",
     "known_enemy_building": "razing known buildings",
     "unprotected_expo": "harassing expo",
+    "ling_flood_expo": "ling flood expo",
     "superior_push_main": "pushing main",
     "timing_push_main": "timing push main",
     "attack_gated_not_superior": "holding (not superior)",
-    "defend_gate_hold_ramp": "holding main ramp",
+    "defend_gate_hold_ramp": "holding home park",
     "no_combat_gate": "no combat gate",
 }
 
@@ -175,11 +179,31 @@ class TeacherBot(BotAI):
                 f"hard defense → tech switch "
                 f"(race={_race_name(scout.enemy_race)} army={army}{extra})"
             )
+        if scout.enemy_dark_templar and not getattr(
+            self, "_logged_dark_templar", False
+        ):
+            self._logged_dark_templar = True
+            await self._intent_chat("DT spotted → Overseer")
+        elif bool(getattr(scout, "enemy_cloak", False)) and not getattr(
+            self, "_logged_enemy_cloak", False
+        ):
+            self._logged_enemy_cloak = True
+            n = int(getattr(scout, "enemy_cloaked_count", 0) or 0)
+            await self._intent_chat(
+                f"cloak/burrow spotted → Overseer (cloaked≈{n})"
+            )
+        if scout.enemy_siege_tanks and not getattr(
+            self, "_logged_siege_tanks", False
+        ):
+            self._logged_siege_tanks = True
+            await self._intent_chat(
+                "siege tanks → Overlord speed + hold ring / dive unsiege"
+            )
 
+        # Drop completed / destroyed once-locks before inventing pending, so a
+        # wiped pool/warren does not look "in flight" to HAVE (E8 rebuild).
+        self.executor._sync_build_issued(self)
         # Surface in-flight build orders so HAVE gaps close while the drone walks.
-        # Do NOT count structures that already exist — `_build_issued_at` keeps
-        # successful once-builds forever, which used to inflate pending and
-        # (with total=ready+pending) confuse tech gates.
         pending_builds: dict = {}
         for name in self.executor._build_issued_at:
             try:
@@ -192,6 +216,22 @@ class TeacherBot(BotAI):
         world = world_state_from_bot(self)
         # Goal ``when: enemy_expanded`` (ling flood vs FE) reads this flag.
         world.enemy_expanded = bool(scout.enemy_expanded)
+        # Goal ``when: enemy_air`` (ling_rush Hydra AA on a mineral bank).
+        world.enemy_air = bool(getattr(scout, "enemy_air", False))
+        # Goal ``when: enemy_dark_templar`` (DT subset) / ``enemy_cloak`` (L43).
+        world.enemy_dark_templar = bool(
+            getattr(scout, "enemy_dark_templar", False)
+        )
+        world.enemy_cloak = bool(getattr(scout, "enemy_cloak", False)) or bool(
+            world.enemy_dark_templar
+        )
+        world.enemy_cloaked_count = int(
+            getattr(scout, "enemy_cloaked_count", 0) or 0
+        )
+        # Goal ``when: enemy_siege_tanks`` → Overlord speed + tank vision (L49).
+        world.enemy_siege_tanks = bool(
+            getattr(scout, "enemy_siege_tanks", False)
+        )
         # Dual-gas unlock sticky once minerals > 500 (survives spend dips).
         from src.teacher.economy_planner import _DUAL_GAS_MINERALS
 
@@ -225,6 +265,9 @@ class TeacherBot(BotAI):
             self.kernel.under_threat = bool(threats) or bool(advancing)
         except Exception:
             self.kernel.under_threat = False
+        world.under_threat = bool(self.kernel.under_threat)
+        # E6 / L54: crushed wave → rebuild eco + army before upgrades / tip.
+        world.army_crushed = bool(getattr(scout, "army_crushed", False))
         # Army planner situation (powers, expos, mop waypoint).
         try:
             from src.teacher.army_planner import build_army_situation_from_bot

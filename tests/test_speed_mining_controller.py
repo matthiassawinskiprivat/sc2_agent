@@ -135,11 +135,24 @@ def test_speed_mining_issues_move_when_in_boost_band():
 
 
 def test_resolve_speed_mining_controller():
-    from src.zerg_build_bot import ZergBuildBot
+    """Resolution wiring without importing ZergBuildBot (pulls cv2 / SC2 UI)."""
+    import pytest
+
     from src.runtime.speed_mining_controller import SpeedMiningController
 
+    pytest.importorskip("cv2")
+    try:
+        from src.zerg_build_bot import ZergBuildBot
+    except ModuleNotFoundError as exc:
+        pytest.skip(f"ZergBuildBot deps missing: {exc}")
     bot = ZergBuildBot(training_conf={"mining_controller": "speed"})
     assert isinstance(bot.mining_controller, SpeedMiningController)
+
+
+def test_speed_mining_controller_constructs():
+    from src.runtime.speed_mining_controller import SpeedMiningController
+
+    assert SpeedMiningController() is not None
 
 
 def test_speed_mining_fills_gas_from_busy_mineral_workers():
@@ -1002,15 +1015,454 @@ def test_sticky_gas_expires_missing_only_when_extractor_has_vacancy():
     asyncio.run(_run())
 
 
-def _make_townhall(tag: int, pos: Point2):
+def _make_townhall(tag: int, pos: Point2, *, is_ready: bool = True):
     th = MagicMock()
     th.tag = tag
     th.position = pos
+    th.is_ready = is_ready
+    th.build_progress = 1.0 if is_ready else 0.4
     th.distance_to = lambda p, _pos=pos: (
         (_pos.x - (getattr(p, "position", p).x)) ** 2
         + (_pos.y - (getattr(p, "position", p).y)) ** 2
     ) ** 0.5
     return th
+
+
+def test_long_distance_prefers_minerals_closest_to_any_base():
+    """E2 LD: pick the expo line nearest a Hatch, not nearest the surplus drone."""
+
+    async def _run():
+        main = Point2((0.0, 0.0))
+        th_main = _make_townhall(100, main)
+
+        bot = MagicMock()
+        bot._mine_anchor_pos = main
+        bot._allow_long_distance_mining = True
+        bot._gas_worker_quota = 0
+        bot.townhalls = [th_main]
+        bot.structures = MagicMock(return_value=MagicMock(ready=MagicMock(exists=False)))
+        bot.vespene_geyser = []
+        bot.do = MagicMock()
+
+        # Full local line (16 seats) so surplus must LD.
+        local = [
+            _make_mineral(10 + i, Point2((5.0 + 0.4 * i, 0.0))) for i in range(8)
+        ]
+        for m in local:
+            m.mineral_contents = 1500
+        # Far third (closer to worker spawn) vs nearer natural (closer to main).
+        far_third = _make_mineral(90, Point2((120.0, 0.0)))
+        far_third.mineral_contents = 1500
+        near_natural = _make_mineral(80, Point2((40.0, 0.0)))
+        near_natural.mineral_contents = 1500
+        bot.mineral_field = local + [far_third, near_natural]
+
+        # 16 on main + 2 surplus standing near the far third.
+        workers = [
+            _make_worker(i, Point2((2.0 + 0.05 * i, 0.0)), is_idle=True)
+            for i in range(1, 17)
+        ]
+        surplus = [
+            _make_worker(100, Point2((115.0, 0.0)), is_idle=True),
+            _make_worker(101, Point2((116.0, 0.0)), is_idle=True),
+        ]
+        bot.workers = workers + surplus
+
+        ctrl = SpeedMiningController()
+        await ctrl.step(bot, {int(w.tag) for w in bot.workers})
+
+        assert ctrl._worker_to_patch[100] == 80
+        assert ctrl._worker_to_patch[101] == 80
+        assert 90 not in ctrl._worker_to_patch.values()
+
+    asyncio.run(_run())
+
+
+def test_long_distance_workers_use_plain_gather_not_speed_boost():
+    """E2 LD: surplus on distant patches must gather, not boost-jitter."""
+
+    async def _run():
+        main = Point2((0.0, 0.0))
+        th_main = _make_townhall(100, main)
+
+        bot = MagicMock()
+        bot._mine_anchor_pos = main
+        bot._allow_long_distance_mining = True
+        bot._gas_worker_quota = 0
+        bot.townhalls = [th_main]
+        bot.structures = MagicMock(return_value=MagicMock(ready=MagicMock(exists=False)))
+        bot.vespene_geyser = []
+        bot.do = MagicMock()
+
+        # One local patch → 2 seats; rest must LD.
+        local = _make_mineral(10, Point2((5.0, 0.0)))
+        local.mineral_contents = 1500
+        distant = _make_mineral(80, Point2((90.0, 0.0)))
+        distant.mineral_contents = 1500
+        bot.mineral_field = [local, distant]
+
+        workers = [
+            _make_worker(i, Point2((2.0 + 0.05 * i, 0.0)), is_idle=True)
+            for i in range(1, 5)
+        ]
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        await ctrl.step(bot, {int(w.tag) for w in workers})
+
+        assert ctrl._worker_to_patch[3] == 80 or ctrl._worker_to_patch[4] == 80
+        # Distant drones: gather only — no move() boost orders.
+        ld_tags = {
+            wtag for wtag, mtag in ctrl._worker_to_patch.items() if mtag == 80
+        }
+        assert ld_tags
+        for w in workers:
+            if int(w.tag) not in ld_tags:
+                continue
+            w.move.assert_not_called()
+            w.gather.assert_called()
+
+    asyncio.run(_run())
+
+
+def test_unfinished_natural_does_not_steal_drones_while_main_underfilled():
+    """
+    E2: a still-building Hatch is not a local mining base.
+
+    After roach-transition expand, unfinished naturals used to enter
+    ``_iter_townhalls`` so their patches counted as local seats. With ~12
+    drones that spread miners onto the morphing expo (~10 left on main) where
+    they wait for the Hatch instead of saturating the ready main line.
+    """
+
+    async def _run():
+        main = Point2((0.0, 0.0))
+        natural = Point2((40.0, 0.0))
+        th_main = _make_townhall(100, main, is_ready=True)
+        th_nat = _make_townhall(101, natural, is_ready=False)
+
+        bot = MagicMock()
+        bot._mine_anchor_pos = main
+        bot._allow_long_distance_mining = True
+        bot._gas_worker_quota = 0
+        bot.townhalls = [th_main, th_nat]
+        bot.structures = MagicMock(return_value=MagicMock(ready=MagicMock(exists=False)))
+        bot.vespene_geyser = []
+        bot.do = MagicMock()
+
+        main_mins = [
+            _make_mineral(10 + i, Point2((5.0 + 0.5 * i, 0.0))) for i in range(8)
+        ]
+        nat_mins = [
+            _make_mineral(50 + i, Point2((45.0 + 0.5 * i, 0.0))) for i in range(8)
+        ]
+        for m in main_mins + nat_mins:
+            m.mineral_contents = 1500
+        bot.mineral_field = main_mins + nat_mins
+
+        workers = [
+            _make_worker(i, Point2((2.0 + 0.05 * i, 0.0)), is_idle=True)
+            for i in range(1, 13)  # 12 < 16 main seats
+        ]
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        await ctrl.step(bot, {int(w.tag) for w in workers})
+
+        main_tags = {int(m.tag) for m in main_mins}
+        nat_tags = {int(m.tag) for m in nat_mins}
+        on_main = sum(
+            1 for mtag in ctrl._worker_to_patch.values() if mtag in main_tags
+        )
+        on_nat = sum(
+            1 for mtag in ctrl._worker_to_patch.values() if mtag in nat_tags
+        )
+        assert on_main == 12
+        assert on_nat == 0
+
+    asyncio.run(_run())
+
+
+def test_one_base_underfilled_does_not_park_drones_at_hatch():
+    """
+    E2: open local seats must gather — never rally idle drones to the Hatch.
+
+    Late-assign used to ``move(open_townhall)`` whenever seats were still open
+    (inverted full-line park). On 1-base that left the mineral line starved
+    while drones stood on the Hatch.
+    """
+
+    async def _run():
+        main = Point2((0.0, 0.0))
+        th_main = _make_townhall(100, main)
+
+        bot = MagicMock()
+        bot._mine_anchor_pos = main
+        bot._allow_long_distance_mining = True  # minerals < Hatch bank
+        bot._gas_worker_quota = 0
+        bot.townhalls = [th_main]
+        bot.structures = MagicMock(return_value=MagicMock(ready=MagicMock(exists=False)))
+        bot.vespene_geyser = []
+        bot.do = MagicMock()
+
+        local = [
+            _make_mineral(10 + i, Point2((5.0 + 0.5 * i, 0.0))) for i in range(8)
+        ]
+        for m in local:
+            m.mineral_contents = 1500
+        # Distant expo present — must not steal drones while main has seats.
+        distant = [
+            _make_mineral(80 + i, Point2((90.0 + 0.5 * i, 0.0))) for i in range(8)
+        ]
+        for m in distant:
+            m.mineral_contents = 1500
+        bot.mineral_field = local + distant
+
+        workers = [
+            _make_worker(i, Point2((2.0 + 0.05 * i, 0.0)), is_idle=True)
+            for i in range(1, 13)  # 12 < 16 seats
+        ]
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        await ctrl.step(bot, {int(w.tag) for w in workers})
+
+        local_tags = {int(m.tag) for m in local}
+        on_local = sum(
+            1 for mtag in ctrl._worker_to_patch.values() if mtag in local_tags
+        )
+        assert on_local == 12
+        for w in workers:
+            assert int(w.tag) in ctrl._worker_to_patch
+            for call in w.move.call_args_list:
+                dest = call[0][0] if call[0] else None
+                if isinstance(dest, Point2):
+                    assert float(dest.distance_to(main)) > 1.0, (
+                        f"worker {w.tag} parked at hatch {dest}"
+                    )
+
+    asyncio.run(_run())
+
+
+def test_long_distance_reclaimed_when_local_seats_reopen():
+    """
+    E2: sticky LD must come home when the main is under 2/field.
+
+    Builders / gas / flee used to leave distant sticky intact while the main
+    sat at ~9 miners with open seats — reclaim before re-assign.
+    """
+
+    async def _run():
+        main = Point2((0.0, 0.0))
+        th_main = _make_townhall(100, main)
+
+        bot = MagicMock()
+        bot._mine_anchor_pos = main
+        bot._allow_long_distance_mining = True
+        bot._gas_worker_quota = 0
+        bot.townhalls = [th_main]
+        bot.structures = MagicMock(return_value=MagicMock(ready=MagicMock(exists=False)))
+        bot.vespene_geyser = []
+        bot.do = MagicMock()
+
+        local = [
+            _make_mineral(10 + i, Point2((5.0 + 0.5 * i, 0.0))) for i in range(8)
+        ]
+        for m in local:
+            m.mineral_contents = 1500
+        distant = [
+            _make_mineral(80 + i, Point2((90.0 + 0.5 * i, 0.0))) for i in range(8)
+        ]
+        for m in distant:
+            m.mineral_contents = 1500
+        bot.mineral_field = local + distant
+
+        # 9 mineral drones — under local capacity (16). Plus 8 "builders" that
+        # must not inflate seat pressure into keeping LD sticky.
+        mineral_workers = [
+            _make_worker(i, Point2((2.0 + 0.05 * i, 0.0)), is_idle=True)
+            for i in range(1, 10)
+        ]
+        builders = []
+        for i in range(20, 28):
+            b = _make_worker(i, Point2((1.0, 1.0)), is_idle=False)
+            b.is_constructing = True
+            builders.append(b)
+        bot.workers = mineral_workers + builders
+
+        ctrl = SpeedMiningController()
+        # Poison sticky: 4 on main, 5 on a far expo — simulate post-builder drain.
+        for w, m in zip(mineral_workers[:4], local[:4]):
+            ctrl._worker_to_patch[int(w.tag)] = int(m.tag)
+            ctrl._patch_to_workers.setdefault(int(m.tag), set()).add(int(w.tag))
+        for w, m in zip(mineral_workers[4:], distant[:5]):
+            ctrl._worker_to_patch[int(w.tag)] = int(m.tag)
+            ctrl._patch_to_workers.setdefault(int(m.tag), set()).add(int(w.tag))
+
+        await ctrl.step(bot, {int(w.tag) for w in mineral_workers})
+
+        local_tags = {int(m.tag) for m in local}
+        distant_tags = {int(m.tag) for m in distant}
+        on_distant = sum(
+            1 for mtag in ctrl._worker_to_patch.values() if mtag in distant_tags
+        )
+        on_local = sum(
+            1 for mtag in ctrl._worker_to_patch.values() if mtag in local_tags
+        )
+        assert on_distant == 0
+        assert on_local == 9
+
+    asyncio.run(_run())
+
+
+def test_speed_mining_gas_pulloff_stays_on_main_when_seats_open():
+    """
+    Metabolic Boost bank (quota 0) must not send drones to a future third.
+
+    Early minerals < 300 used to allow LD in the assign pool even while the
+    main still had open 2/field seats → jitter on empty expo patches.
+    """
+
+    async def _run():
+        main = Point2((0.0, 0.0))
+        th_main = _make_townhall(100, main)
+
+        bot = MagicMock()
+        bot._mine_anchor_pos = main
+        bot._allow_long_distance_mining = True  # minerals < Hatch cost
+        bot._gas_worker_quota = 0
+        bot.townhalls = [th_main]
+        bot.structures = MagicMock(return_value=MagicMock(ready=MagicMock(exists=False)))
+        bot.vespene_geyser = []
+        bot.do = MagicMock()
+
+        local = [
+            _make_mineral(10 + i, Point2((5.0 + 0.5 * i, 0.0))) for i in range(8)
+        ]
+        for m in local:
+            m.mineral_contents = 1500
+        # Future third — must not receive drones while main has seats.
+        third = [
+            _make_mineral(80 + i, Point2((90.0 + 0.5 * i, 0.0))) for i in range(8)
+        ]
+        for m in third:
+            m.mineral_contents = 1500
+        bot.mineral_field = local + third
+
+        workers = [
+            _make_worker(i, Point2((2.0 + 0.05 * i, 0.0)), is_idle=True)
+            for i in range(1, 13)
+        ]
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        await ctrl.step(bot, {int(w.tag) for w in workers})
+
+        local_tags = {int(m.tag) for m in local}
+        third_tags = {int(m.tag) for m in third}
+        on_third = sum(
+            1 for mtag in ctrl._worker_to_patch.values() if mtag in third_tags
+        )
+        on_local = sum(
+            1 for mtag in ctrl._worker_to_patch.values() if mtag in local_tags
+        )
+        assert on_third == 0
+        assert on_local == 12
+
+    asyncio.run(_run())
+
+
+def test_speed_mining_partial_line_caps_at_two_per_patch_and_long_distance():
+    """E2: 5 local patches → 10 seats; surplus goes LD, never stacks 40 on 5."""
+
+    async def _run():
+        main = Point2((0.0, 0.0))
+        th_main = _make_townhall(100, main)
+
+        bot = MagicMock()
+        bot._mine_anchor_pos = main
+        bot._allow_long_distance_mining = True
+        bot.townhalls = [th_main]
+        bot.structures = MagicMock(return_value=MagicMock(ready=MagicMock(exists=False)))
+        bot.vespene_geyser = []
+        bot.do = MagicMock()
+
+        local = [_make_mineral(10 + i, Point2((5.0 + 0.5 * i, 0.0))) for i in range(5)]
+        for m in local:
+            m.mineral_contents = 1500
+        distant = [
+            _make_mineral(50 + i, Point2((80.0 + 0.5 * i, 0.0))) for i in range(8)
+        ]
+        for m in distant:
+            m.mineral_contents = 1500
+        bot.mineral_field = local + distant
+
+        workers = [
+            _make_worker(i, Point2((1.0 + 0.02 * i, 0.0)), is_idle=True)
+            for i in range(1, 41)
+        ]
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        await ctrl.step(bot, {int(w.tag) for w in workers})
+
+        local_tags = {int(m.tag) for m in local}
+        distant_tags = {int(m.tag) for m in distant}
+        on_local = sum(
+            1 for mtag in ctrl._worker_to_patch.values() if mtag in local_tags
+        )
+        on_distant = sum(
+            1 for mtag in ctrl._worker_to_patch.values() if mtag in distant_tags
+        )
+        assert on_local == 10  # 5 patches × 2
+        assert on_distant == 16  # 8 × 2
+        assert on_local + on_distant == 26
+        for mtag in local_tags:
+            assert len(ctrl._patch_to_workers.get(mtag, ())) <= 2
+
+    asyncio.run(_run())
+
+
+def test_speed_mining_single_patch_base_does_not_stack_ten():
+    """E2: one remaining local patch seats 2; extras go long-distance."""
+
+    async def _run():
+        main = Point2((0.0, 0.0))
+        th_main = _make_townhall(100, main)
+
+        bot = MagicMock()
+        bot._mine_anchor_pos = main
+        bot._allow_long_distance_mining = True
+        bot.townhalls = [th_main]
+        bot.structures = MagicMock(return_value=MagicMock(ready=MagicMock(exists=False)))
+        bot.vespene_geyser = []
+        bot.do = MagicMock()
+
+        local = _make_mineral(10, Point2((5.0, 0.0)))
+        local.mineral_contents = 400
+        distant = [
+            _make_mineral(50 + i, Point2((70.0 + i, 0.0))) for i in range(4)
+        ]
+        for m in distant:
+            m.mineral_contents = 1500
+        bot.mineral_field = [local] + distant
+
+        workers = [
+            _make_worker(i, Point2((1.0 + 0.05 * i, 0.0)), is_idle=True)
+            for i in range(1, 11)
+        ]
+        bot.workers = workers
+
+        ctrl = SpeedMiningController()
+        await ctrl.step(bot, {int(w.tag) for w in workers})
+
+        assert len(ctrl._patch_to_workers.get(10, ())) == 2
+        on_distant = sum(
+            1 for mtag in ctrl._worker_to_patch.values() if mtag != 10
+        )
+        assert on_distant == 8
+
+    asyncio.run(_run())
 
 
 def test_speed_mining_spreads_drones_across_bases_cap_16():

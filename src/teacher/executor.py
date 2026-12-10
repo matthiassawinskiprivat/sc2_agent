@@ -20,13 +20,20 @@ from src.runtime.mining_controller import (
     worker_under_threat,
 )
 from src.runtime.speed_mining_controller import SpeedMiningController
-from src.runtime.stub_combat_controller import StubCombatController
+from src.runtime.stub_combat_controller import (
+    StubCombatController,
+    _centroid,
+    list_enemy_siege_tanks,
+    tank_army_centroid,
+    tank_vision_ol_posts,
+)
 from src.teacher.gas_policy import WORKERS_PER_EXTRACTOR, gas_worker_cap
 from src.teacher.scout import (
     NATURAL_CHECK_INTERVAL_LOOPS,
     NATURAL_PERCH_MIN_DIST,
     natural_perch_or_fallback,
     overlord_evade_ground_aa,
+    overseer_army_follow_point,
     plan_overlord_scouting,
 )
 
@@ -49,7 +56,10 @@ _PERIMETER_MIN_HATCH_DIST = 5.5
 # 3×3 footprints (~1.5 radius) plus drone pathing — keep income lines open.
 _MINERAL_PATH_CLEARANCE = 3.0
 _GAS_PATH_CLEARANCE = 3.0
-# Pool-ring offsets for nest/warren/echamber (creep). Filtered by worker paths.
+# Creep-ring offsets for nest/warren/echamber (around pool + hatch).
+# Every candidate is filtered by ``blocks_base_worker_paths`` — never between
+# Hatch↔minerals or Hatch↔gas. Wider ring so a crowded main still finds a cell
+# (season-2 `chat_nest_placement_fail` after path filter tightened).
 _NEST_WARREN_POOL_OFFSETS: Tuple[Tuple[int, int], ...] = (
     (4, 0),
     (-4, 0),
@@ -61,12 +71,32 @@ _NEST_WARREN_POOL_OFFSETS: Tuple[Tuple[int, int], ...] = (
     (-4, -4),
     (5, 2),
     (-5, 2),
+    (5, -2),
+    (-5, -2),
     (2, 5),
     (2, -5),
+    (-2, 5),
+    (-2, -5),
     (6, 0),
     (-6, 0),
     (0, 6),
     (0, -6),
+    (6, 3),
+    (-6, 3),
+    (6, -3),
+    (-6, -3),
+    (3, 6),
+    (-3, 6),
+    (3, -6),
+    (-3, -6),
+    (7, 0),
+    (-7, 0),
+    (0, 7),
+    (0, -7),
+    (5, 5),
+    (5, -5),
+    (-5, 5),
+    (-5, -5),
 )
 # Retry if a build order never produced a pending structure (cancelled).
 # 32 (~1.4s) was too short — nest drones still walking lost the lock, a second
@@ -161,6 +191,8 @@ class TeacherExecutor:
         self._expand_blacklist: Dict[Tuple[int, int], int] = {}
         # Throttle "No placement for NEST/WARREN" warnings (per structure name).
         self._last_placement_warn_loop: Dict[str, int] = {}
+        # Debounce BO-block / stall lines mirrored to intent chat (no console flood).
+        self._intent_warn_last_loop: Dict[str, int] = {}
         # Do not run can_place/find_placement every frame — 12 awaits/step
         # soft-locked games to ~30min (iter28).
         self._last_placement_try_loop: Dict[str, int] = {}
@@ -229,9 +261,23 @@ class TeacherExecutor:
         # spends and leaves a 1k+ mineral bank with empty extractors.
         vespene = int(getattr(bot, "vespene", 0) or 0)
         minerals = int(getattr(bot, "minerals", 0) or 0)
-        from src.teacher.economy_planner import _DUAL_GAS_MINERALS
+        from src.teacher.economy_planner import _DUAL_GAS_MINERALS, _HATCHERY_MINERALS
 
-        if minerals > int(_DUAL_GAS_MINERALS):
+        # Bane rush: never bleed gas until Centrifugal Hooks is done — the
+        # bank funds Lair → Hooks (L40). Roach paths still bleed at >500.
+        strategy = str(getattr(bot, "_teacher_strategy", "") or "")
+        hooks_done = False
+        try:
+            from sc2.ids.upgrade_id import UpgradeId
+
+            ups = getattr(getattr(bot, "state", None), "upgrades", None) or set()
+            hooks_done = UpgradeId.CENTRIFICALHOOKS in ups
+        except Exception:
+            hooks_done = False
+        bane_save_gas = strategy == "bane_transition" and not hooks_done
+        if bane_save_gas:
+            self._gas_bleed_active = False
+        elif minerals > int(_DUAL_GAS_MINERALS):
             self._gas_bleed_active = False
         elif vespene > _GAS_BLEED_START:
             self._gas_bleed_active = True
@@ -239,6 +285,17 @@ class TeacherExecutor:
             self._gas_bleed_active = False
         if self._gas_bleed_active:
             self._gas_worker_quota = 0
+
+        # Long-distance (E2–E4): only when the local line is oversat / empty /
+        # fading — never solely because minerals < Hatch cost (that used to
+        # open the distant assign pool while the main still had free seats).
+        # Expand remains #1 via planner once bank ≥ Hatch (E3); LD is the bridge.
+        from src.runtime.mining_controller import mining_line_status
+
+        needs_ld, needs_replace = mining_line_status(bot)
+        bot._needs_long_distance = bool(needs_ld)
+        bot._needs_base_replace = bool(needs_replace)
+        bot._allow_long_distance_mining = bool(needs_ld or needs_replace)
 
         # Hard gate: recompute from live townhalls (ignore speculative flags).
         # Planner standing can be correct while sticky speed-mining still fills.
@@ -272,18 +329,42 @@ class TeacherExecutor:
 
         if macro is not None:
             await self._apply_macro(bot, macro)
+        # E5/E7: RESEARCH / EXPAND / BUILD use the macro slot but larva is free
+        # — dump a floating bank into army so 10k minerals never sit unused.
+        await self._maybe_dump_bank_into_army(bot, macro)
         if standing_inject:
             await self._inject(bot)
         worker_tags = {int(w.tag) for w in bot.workers} if getattr(bot, "workers", None) else set()
         # Critical: mining must not overwrite a build order issued this frame
         # (orders are not visible as BUILD_ until the next observation).
         # Threatened protected builders were cleared by ``_evacuate_builders``.
-        mine_tags = worker_tags - self._protected_worker_tags
+        # L53 drone militia: while a 2-base raid has no fighting army, reserve
+        # drones for form-up / all-in. Only ≤20% HP remine tags keep mining.
+        from src.runtime.stub_combat_controller import (
+            _is_army_unit,
+            drone_militia_eligible_on_bot,
+        )
+
+        militia_fight = set(getattr(self.combat, "militia_fight_tags", set()) or ())
+        militia_remine = set(getattr(self.combat, "militia_remine_tags", set()) or ())
+        live_army = [
+            u
+            for u in list(getattr(bot, "units", None) or [])
+            if _is_army_unit(u)
+        ]
+        militia_raid, _, _ = drone_militia_eligible_on_bot(bot, army=live_army)
+        if militia_raid or bool(getattr(self.combat, "militia_active", False)):
+            mine_tags = (
+                worker_tags - self._protected_worker_tags
+            ) & militia_remine
+        else:
+            mine_tags = worker_tags - self._protected_worker_tags - militia_fight
         await self.mining.step(bot, mine_tags)
         # Also yank any leftover mining drones sitting on the raid (mining
         # controllers do this too; keep a belt-and-suspenders pass for
         # NoOpMiningController / tests). Skip drones already on gas — a
         # flee+gather thrash every frame froze vespene after nest (iter3–14).
+        # Skip L53 militia fighters (combat owns them).
         if bot.workers:
             gas_tags = self._gas_order_tags(bot, self._ready_extractors(bot))
 
@@ -305,7 +386,9 @@ class TeacherExecutor:
                 [
                     w
                     for w in bot.workers
-                    if int(w.tag) in mine_tags and not _on_gas_evac(w)
+                    if int(w.tag) in mine_tags
+                    and int(w.tag) not in militia_fight
+                    and not _on_gas_evac(w)
                 ],
             )
         # Hammer AFTER evacuate: speed-mining sticky/assigned bugs + raid flee
@@ -317,9 +400,14 @@ class TeacherExecutor:
         # same frame (iter16–21: nest + huge gas bank, zero Banelings). Morph
         # after combat failed too: Unit.__call__ KeyErrors when game_data
         # lacks ability 4121, and pending combat actions raced the batch.
-        await self._maybe_morph_banelings(bot)
+        under_threat = bool(
+            getattr(getattr(bot, "kernel", None), "under_threat", False)
+        )
+        await self._maybe_morph_banelings(bot, under_threat=under_threat)
         self.combat.apply(bot, self._standing_combat)
         self._direct_scout_overlords(bot)
+        self._keep_overlords_on_tank_army(bot)
+        self._keep_overseers_with_army(bot)
 
     async def _apply_macro(self, bot: Any, cmd: Command) -> None:
         if cmd.command_type == CommandType.BUILD and cmd.unit_type_id is not None:
@@ -334,6 +422,95 @@ class TeacherExecutor:
             await self._build(bot, UnitTypeId.HATCHERY)
         elif cmd.command_type == CommandType.RESEARCH and cmd.upgrade_id is not None:
             await self._research(bot, cmd.upgrade_id)
+
+    async def _maybe_dump_bank_into_army(
+        self, bot: Any, macro: Optional[Command]
+    ) -> None:
+        """
+        E7: if the macro slot was tech/expand/queen, still spend larva on army.
+
+        Planner can only issue one macro command per frame. Glial / Hatch /
+        Hydra Den / Overlord speed / Queens used to leave multi-k minerals +
+        idle larva (esp. ``ling_rush``, which has no economy pipeline). Skip
+        only when the macro already trained the strategy army unit.
+        """
+        from src.teacher.composition import unit_producible
+        from src.teacher.economy_planner import (
+            _ARMY_SPEND_BUFFER,
+            can_spend_larva_on_army,
+        )
+        from src.teacher.milestones import pipeline_for
+        from src.teacher.world_state import world_state_from_bot
+
+        if int(getattr(bot, "minerals", 0) or 0) < int(_ARMY_SPEND_BUFFER):
+            return
+        if int(getattr(bot, "supply_left", 0) or 0) < 2:
+            return
+        try:
+            larva = list(getattr(bot, "larva", None) or [])
+        except TypeError:
+            larva = []
+        if not larva:
+            return
+
+        strategy = str(getattr(bot, "_teacher_strategy", "") or "")
+        pipe = pipeline_for(strategy) if strategy else None
+        # ling_rush has no pipeline — still dump Lings (ZvT 4k bank bug).
+        _ARMY_BY_STRATEGY = {
+            "ling_rush": "ZERGLING",
+            "bane_transition": "ZERGLING",
+            "roach_transition": "ROACH",
+            "roach_contain": "ROACH",
+        }
+        unit_name = (
+            str(pipe.army_unit or "ROACH").upper()
+            if pipe is not None
+            else _ARMY_BY_STRATEGY.get(strategy, "ZERGLING")
+        )
+        try:
+            unit_type = UnitTypeId[unit_name]
+        except KeyError:
+            return
+        if (
+            macro is not None
+            and macro.command_type == CommandType.TRAIN
+            and macro.unit_type_id == unit_type
+        ):
+            # Macro already spent larva on the army unit this frame.
+            return
+
+        # Pre-expand / saturate phase locks: do not dump Roaches on 1-base.
+        try:
+            from src.teacher.bo_phase import (
+                executor_blocks_tech_pre_expand,
+                executor_blocks_warren_pre_saturate,
+            )
+
+            if executor_blocks_tech_pre_expand(bot):
+                return
+            if (
+                unit_name == "ROACH"
+                and executor_blocks_warren_pre_saturate(bot)
+            ):
+                return
+        except Exception:
+            pass
+
+        try:
+            world = world_state_from_bot(bot)
+        except Exception:
+            return
+        if not can_spend_larva_on_army(world):
+            return
+        if not unit_producible(world, unit_name):
+            return
+
+        from src.teacher.composition import compose_deficit
+
+        n = int(compose_deficit(world, unit_name))
+        if n <= 0:
+            return
+        await self._train(bot, unit_type, count=n)
 
     def _do(self, bot: Any, action) -> None:
         do = getattr(bot, "do", None)
@@ -399,7 +576,11 @@ class TeacherExecutor:
                     # Stuck order (cancelled) — give up the lock.
                     self._build_issued_at.pop(name, None)
                 continue
+            # Building exists → drop the once-lock. Keeping it forever made
+            # ``pending_builds`` invent a fake in-flight after the structure
+            # was destroyed (HAVE stayed "done", E8 rebuild never opened).
             if self._structure_count(bot, tid) >= 1:
+                self._build_issued_at.pop(name, None)
                 continue
             issued_at = self._build_issued_at[name]
             if loop - issued_at >= _BUILD_ORDER_GRACE_LOOPS:
@@ -435,12 +616,25 @@ class TeacherExecutor:
         pool = idle or candidates
         return min(pool, key=lambda w: w.distance_to(near))
 
+    # ~20s between identical intent-warn chat lines (Faster ≈ 22.4 loops/s).
+    _INTENT_WARN_COOLDOWN_LOOPS = 448
+
     async def _intent_warn(self, bot: Any, message: str) -> None:
-        """Log a tech stall and mirror it to Teacher intent chat for analysis."""
+        """
+        Durable BO / tech stall for replay analysis (team chat).
+
+        Debounced per message — never flood console or chat every frame when
+        the planner re-requests a blocked action (e.g. 3rd Hatch pre-Lair).
+        """
         msg = str(message or "").strip()
         if not msg:
             return
-        logger.warning(msg)
+        loop = self._game_loop(bot)
+        last = int(self._intent_warn_last_loop.get(msg, -10**9))
+        if loop - last < int(self._INTENT_WARN_COOLDOWN_LOOPS):
+            return
+        self._intent_warn_last_loop[msg] = loop
+        logger.debug(msg)
         chat = getattr(bot, "_intent_chat", None)
         if not callable(chat):
             return
@@ -466,21 +660,25 @@ class TeacherExecutor:
             )
 
             if executor_blocks_tech_pre_expand(bot):
-                logger.info(
-                    f"Block {structure_type.name} pre-natural — expanding instead"
+                await self._intent_warn(
+                    bot,
+                    f"block {structure_type.name} pre-natural — expanding instead",
                 )
                 await self._build_expand(bot)
                 return
             if executor_blocks_warren_pre_saturate(bot):
-                logger.info(
-                    f"Block {structure_type.name} pre-saturate — drones first"
+                await self._intent_warn(
+                    bot,
+                    f"block {structure_type.name} pre-saturate — drones first",
                 )
                 return
             if (
                 structure_type == UnitTypeId.LAIR
                 and executor_blocks_lair_pre_roach_ball(bot)
             ):
-                logger.info("Block LAIR pre-20-Roaches — army first")
+                await self._intent_warn(
+                    bot, "block LAIR pre-20-Roaches — army first"
+                )
                 return
         if structure_type == UnitTypeId.LAIR:
             await self._morph_lair(bot)
@@ -527,6 +725,7 @@ class TeacherExecutor:
             UnitTypeId.BANELINGNEST,
             UnitTypeId.ROACHWARREN,
             UnitTypeId.EVOLUTIONCHAMBER,
+            UnitTypeId.HYDRALISKDEN,
         ):
             pos = await self._find_nest_warren_placement(
                 bot,
@@ -622,8 +821,9 @@ class TeacherExecutor:
         Place Baneling Nest / Roach Warren / Evo Chamber off income paths.
 
         Prefer the hatch perimeter (already scored away from minerals / gas),
-        then a creep ring around the pool. Every candidate is rejected if it
-        sits on the hatch↔mineral or hatch↔gas drone corridor.
+        then creep rings around the pool **and** hatch. Every candidate is
+        rejected if it sits between Hatch↔minerals or Hatch↔gas — never choke
+        the mineral line for a Baneling Nest.
         """
         pool_pos: Optional[Point2] = None
         try:
@@ -635,17 +835,50 @@ class TeacherExecutor:
                     break
         except Exception:
             pool_pos = None
+        # Nest/warren need a finished pool (creep + tech). Keep probing later.
         if pool_pos is None:
             return None
+
+        mineral_pts = [p for p in (_pos(m) for m in minerals) if p is not None]
+        mineral_c = _mineral_centroid(mineral_pts)
 
         def _ok(cand: Point2) -> bool:
             return not blocks_base_worker_paths(
                 cand, hatch=hatch, minerals=minerals, gas=gas
             )
 
+        def _score(cand: Point2) -> float:
+            """Higher = better: off corridors, away from mineral line."""
+            score = 0.0
+            if mineral_c is not None:
+                score += float(cand.distance_to(mineral_c))
+                # Prefer the side of the hatch opposite the minerals.
+                if float(cand.distance_to(mineral_c)) < float(
+                    hatch.distance_to(mineral_c)
+                ):
+                    score -= 20.0
+            score += float(cand.distance_to(hatch)) * 0.25
+            if gas is not None:
+                gp = _pos(gas)
+                if gp is not None:
+                    score += 2.0 * _dist_point_to_segment(cand, hatch, gp)
+            return score
+
         candidates: List[Point2] = []
-        # 1) Perimeter anchor + small ring (off mineral/gas paths).
-        candidates.append(near)
+        seen: Set[Tuple[int, int]] = set()
+
+        def _add(p: Optional[Point2]) -> None:
+            pt = _pos(p)
+            if pt is None:
+                return
+            key = (int(round(float(pt.x))), int(round(float(pt.y))))
+            if key in seen:
+                return
+            seen.add(key)
+            candidates.append(pt)
+
+        # 1) Perimeter anchor + small ring (scored off mineral/gas paths).
+        _add(near)
         for dx, dy in (
             (2, 0),
             (-2, 0),
@@ -655,36 +888,45 @@ class TeacherExecutor:
             (3, -3),
             (-3, 3),
             (-3, -3),
+            (4, 0),
+            (-4, 0),
+            (0, 4),
+            (0, -4),
         ):
-            candidates.append(
-                Point2((float(near.x) + dx, float(near.y) + dy))
-            )
-        # 2) Pool creep ring — nest/warren need creep; filter mineral corridor.
-        for dx, dy in _NEST_WARREN_POOL_OFFSETS:
-            candidates.append(
-                Point2((float(pool_pos.x) + dx, float(pool_pos.y) + dy))
-            )
+            _add(Point2((float(near.x) + dx, float(near.y) + dy)))
+        # 2) Pool + hatch creep rings — nest needs creep; filter corridors.
+        for origin in (pool_pos, hatch):
+            for dx, dy in _NEST_WARREN_POOL_OFFSETS:
+                _add(
+                    Point2((float(origin.x) + dx, float(origin.y) + dy))
+                )
 
+        # Clear-of-path cells first, best score first (away from mineral line).
         can_one = getattr(bot, "can_place_single", None)
         if callable(can_one):
-            for cand in candidates:
-                if not _ok(cand):
-                    continue
+            ordered = sorted(
+                (c for c in candidates if _ok(c)),
+                key=_score,
+                reverse=True,
+            )
+            for cand in ordered:
                 try:
                     if await can_one(structure_type, cand):
                         return cand
                 except Exception:
                     continue
 
-        for anchor in (near, pool_pos):
-            for attempt in range(3):
+        # Engine search — keep rejecting mineral/gas corridor hits.
+        anchors = [near, pool_pos, hatch]
+        for anchor in anchors:
+            for attempt in range(5):
                 try:
                     pos = await bot.find_placement(
                         structure_type,
                         near=anchor,
-                        placement_step=2,
-                        max_distance=14,
-                        random_alternative=True,
+                        placement_step=1,
+                        max_distance=20,
+                        random_alternative=attempt > 0,
                     )
                 except Exception:
                     pos = None
@@ -792,7 +1034,10 @@ class TeacherExecutor:
         from src.teacher.bo_phase import executor_blocks_third_pre_army_tech
 
         if executor_blocks_third_pre_army_tech(bot):
-            logger.info("Block HATCHERY 3rd — finish warren/Roach ball/Lair first")
+            await self._intent_warn(
+                bot,
+                "block HATCHERY 3rd — finish warren/Roach ball/Lair first",
+            )
             return
         # Avoid double-queuing while a hatch drone is already walking.
         pending = getattr(bot, "already_pending", None)
@@ -1125,8 +1370,35 @@ class TeacherExecutor:
         # extractor. Matching only extractor tags made on_gas False → stop()+
         # re-gather every frame → flat 22g after nest (iter3–15).
         gas_tags = self._gas_order_tags(bot, extractors)
-        minerals = list(getattr(bot, "mineral_field", None) or [])
+        # Local mineral line only — never nearest-of-map (that sent Metabolic
+        # Boost pull-off drones to a future third expo to jitter).
+        from src.runtime.mining_controller import (
+            _LOCAL_MINERAL_RADIUS,
+            _collect_local_minerals,
+            mining_assignment_minerals,
+        )
+
+        local_m, distant_m = mining_assignment_minerals(bot)
+        minerals = list(local_m) + list(distant_m)
+        if not minerals:
+            minerals = list(_collect_local_minerals(bot))
         townhall = self._townhall_for_gas_return(bot)
+        if not minerals:
+            # Unit-test fixtures often lack real distance_to / contents.
+            raw = list(getattr(bot, "mineral_field", None) or [])
+            tpos = getattr(townhall, "position", None) if townhall is not None else None
+            near: list = []
+            if isinstance(tpos, Point2) and raw:
+                for m in raw:
+                    try:
+                        d = m.distance_to(tpos)
+                        if isinstance(d, (int, float)) and float(d) <= float(
+                            _LOCAL_MINERAL_RADIUS
+                        ):
+                            near.append(m)
+                    except (TypeError, ValueError):
+                        continue
+            minerals = near if near else raw
 
         # Quota 0: leave gas. Carriers deliver first (never stop→minerals while
         # holding vespene — that stuck drones after the 100-gas ling-speed bank).
@@ -1402,7 +1674,15 @@ class TeacherExecutor:
         cost_m, cost_v, cost_supply = _train_cost(unit_type)
 
         if unit_type == UnitTypeId.BANELING:
-            await self._morph_banelings(bot, n_orders)
+            under_threat = bool(
+                getattr(getattr(bot, "kernel", None), "under_threat", False)
+            )
+            if self._baneling_morph_allowed(bot, under_threat=under_threat):
+                await self._morph_banelings(bot, n_orders)
+            return
+
+        if unit_type == UnitTypeId.OVERSEER:
+            await self._morph_overseers(bot, n_orders)
             return
 
         if unit_type == UnitTypeId.QUEEN:
@@ -1420,6 +1700,12 @@ class TeacherExecutor:
                 supply_left -= cost_supply
             return
 
+        # SC2 hard ceiling: further Overlords do not raise supply_cap past 200.
+        # Planner clamps via ``overlord_cap_headroom``; this is the last gate.
+        if unit_type == UnitTypeId.OVERLORD:
+            if int(getattr(bot, "supply_cap", 0) or 0) >= 200:
+                return
+
         larva = getattr(bot, "larva", None)
         try:
             larva_list = list(larva) if larva is not None else []
@@ -1436,8 +1722,38 @@ class TeacherExecutor:
             if unit_type != UnitTypeId.OVERLORD:
                 supply_left -= cost_supply
 
-    async def _maybe_morph_banelings(self, bot: Any) -> None:
-        """Spend gas on Banelings whenever the nest is ready (non-macro)."""
+    def _centrifical_hooks_done(self, bot: Any) -> bool:
+        """True when Centrifugal Hooks (Baneling speed) is researched."""
+        from sc2.ids.upgrade_id import UpgradeId
+
+        state = getattr(bot, "state", None)
+        ups = getattr(state, "upgrades", None) if state is not None else None
+        if ups is None:
+            return False
+        try:
+            if UpgradeId.CENTRIFICALHOOKS in ups:
+                return True
+        except Exception:
+            pass
+        # String / name fallbacks for test doubles.
+        for item in ups:
+            name = getattr(item, "name", None) or str(item)
+            if str(name).upper() in ("CENTRIFICALHOOKS", "CENTRIFUGALHOOKS"):
+                return True
+        return False
+
+    def _baneling_morph_allowed(
+        self, bot: Any, *, under_threat: bool = False
+    ) -> bool:
+        """L40: pre-Hooks morph only when an attack is incoming."""
+        if self._centrifical_hooks_done(bot):
+            return True
+        return bool(under_threat)
+
+    async def _maybe_morph_banelings(
+        self, bot: Any, *, under_threat: bool = False
+    ) -> None:
+        """Morph Banelings when nest+gas are up (gated by L40 before Hooks)."""
         self._sync_baneling_morph_latches(bot)
         try:
             nests = bot.structures(UnitTypeId.BANELINGNEST)
@@ -1447,6 +1763,8 @@ class TeacherExecutor:
             if len(list(ready)) < 1:
                 return
         except Exception:
+            return
+        if not self._baneling_morph_allowed(bot, under_threat=under_threat):
             return
         minerals = int(getattr(bot, "minerals", 0) or 0)
         vespene = int(getattr(bot, "vespene", 0) or 0)
@@ -1593,6 +1911,65 @@ class TeacherExecutor:
                 return False
         return result is not False
 
+    @staticmethod
+    def _baneling_morph_candidates(
+        lings: List[Any],
+        bot: Any,
+        *,
+        reserve: int,
+        latched: Set[int],
+    ) -> List[Any]:
+        """
+        L46: morph home / near-base Lings only — never tip bodies in the
+        enemy base (those must stay as Zerglings on the objective).
+        """
+        if len(lings) <= int(reserve):
+            return []
+        from src.runtime.mining_controller import _iter_townhalls
+
+        halls = _iter_townhalls(bot)
+        enemy = _enemy_start_point(bot)
+        # Soft keep-out: do not morph Lings already deep in their base.
+        enemy_keep = 35.0
+
+        def _home_dist(ling: Any) -> float:
+            pos = getattr(ling, "position", None)
+            if not isinstance(pos, Point2):
+                return 0.0
+            best = float("inf")
+            for th in halls:
+                th_pos = getattr(th, "position", None)
+                if not isinstance(th_pos, Point2):
+                    continue
+                try:
+                    best = min(best, float(pos.distance_to(th_pos)))
+                except (TypeError, ValueError):
+                    continue
+            return 0.0 if best == float("inf") else best
+
+        def _near_enemy(ling: Any) -> bool:
+            if not isinstance(enemy, Point2):
+                return False
+            pos = getattr(ling, "position", None)
+            if not isinstance(pos, Point2):
+                return False
+            try:
+                return float(pos.distance_to(enemy)) <= enemy_keep
+            except (TypeError, ValueError):
+                return False
+
+        pool = [
+            ling
+            for ling in lings
+            if int(getattr(ling, "tag", -1)) not in latched
+            and not _near_enemy(ling)
+        ]
+        # Closest-to-Hatch first; reserve is vs total ready Lings (tip may be
+        # the ones we refused to morph near the enemy).
+        pool.sort(key=_home_dist)
+        can_take = max(0, len(lings) - int(reserve))
+        return pool[:can_take]
+
     async def _morph_banelings(self, bot: Any, count: int = 1) -> None:
         """Morph up to ``count`` Zerglings into Banelings (25/25 each)."""
         n = max(1, int(count))
@@ -1619,11 +1996,9 @@ class TeacherExecutor:
         # bank after crush, reserve 2 so morph can start (iter31: 0 Banelings).
         reserve = 2 if vespene >= 100 else 4
         latched = set(self._baneling_morph_until)
-        available = [
-            ling
-            for ling in (lings[:-reserve] if len(lings) > reserve else [])
-            if int(getattr(ling, "tag", -1)) not in latched
-        ]
+        available = self._baneling_morph_candidates(
+            lings, bot, reserve=reserve, latched=latched
+        )
         if not available:
             return
         ability_id = await self._resolve_baneling_morph_ability_id(
@@ -1671,11 +2046,10 @@ class TeacherExecutor:
         if issued == 0 and to_morph:
             # Force re-resolve next frame (cached id may be wrong).
             self._baneling_morph_ability_id = None
-            logger.warning(
-                "Baneling morph issued 0/{} (nest up, bank ok, ability_id={}) "
-                "— check live ability path",
-                len(to_morph),
-                ability_id,
+            await self._intent_warn(
+                bot,
+                f"baneling morph issued 0/{len(to_morph)} "
+                f"(nest up, bank ok, ability_id={ability_id})",
             )
 
     async def _inject(self, bot: Any) -> None:
@@ -1704,6 +2078,199 @@ class TeacherExecutor:
                 ]
             except TypeError:
                 return []
+
+    def _iter_overseers(self, bot: Any) -> List[Any]:
+        units = getattr(bot, "units", None)
+        if units is None:
+            return []
+        try:
+            return list(units(UnitTypeId.OVERSEER))
+        except Exception:
+            try:
+                return [
+                    u
+                    for u in list(units)
+                    if getattr(u, "type_id", None) == UnitTypeId.OVERSEER
+                ]
+            except TypeError:
+                return []
+
+    async def _morph_overseers(self, bot: Any, count: int = 1) -> None:
+        """Morph Overlords → Overseers (L43 detection vs cloak / burrow)."""
+        n = max(1, int(count))
+        cost_m, cost_v, _ = _train_cost(UnitTypeId.OVERSEER)
+        minerals = int(getattr(bot, "minerals", 0) or 0)
+        vespene = int(getattr(bot, "vespene", 0) or 0)
+        # Need Lair (or Hive) tech.
+        structures = getattr(bot, "structures", None)
+        lair_ready = False
+        if structures is not None:
+            try:
+                for s in list(structures):
+                    tid = getattr(s, "type_id", None)
+                    name = str(getattr(tid, "name", tid) or "").upper()
+                    if name in ("LAIR", "HIVE") and bool(
+                        getattr(s, "is_ready", True)
+                    ):
+                        lair_ready = True
+                        break
+            except TypeError:
+                lair_ready = False
+        if not lair_ready:
+            return
+        ols = self._iter_overlords(bot)
+        # Prefer non-scout OLs so the natural perch survives when possible.
+        scout_tag = self._scout_overlord_tag or self._ol_natural_tag
+        ordered = sorted(
+            ols,
+            key=lambda u: (
+                0
+                if int(getattr(u, "tag", -1)) != int(scout_tag or -2)
+                else 1,
+                int(getattr(u, "tag", 0)),
+            ),
+        )
+        morphed = 0
+        for ol in ordered:
+            if morphed >= n:
+                break
+            if minerals < cost_m or vespene < cost_v:
+                break
+            # Skip already morphing / cocoons.
+            tid = getattr(ol, "type_id", None)
+            if tid == UnitTypeId.OVERLORDCOCOON:
+                continue
+            try:
+                self._do(bot, ol(AbilityId.MORPH_OVERSEER))
+            except Exception:
+                try:
+                    morph = getattr(ol, "morph", None)
+                    if callable(morph):
+                        self._do(bot, morph(UnitTypeId.OVERSEER))
+                    else:
+                        continue
+                except Exception:
+                    continue
+            minerals -= cost_m
+            vespene -= cost_v
+            morphed += 1
+
+    def _keep_overlords_on_tank_army(self, bot: Any) -> None:
+        """
+        L50: park spare Overlords around a visible Siege Tank ball for vision.
+
+        Natural perch stays on expo watch; flanks / proxy / extras take the
+        standoff ring. Ground-AA evade in ``_direct_scout_overlords`` still
+        peels first when a Marine / Turret reaches them.
+        """
+        scout = getattr(getattr(bot, "kernel", None), "scout", None)
+        if scout is None or not bool(getattr(scout, "enemy_siege_tanks", False)):
+            return
+        hostiles: List[Any] = []
+        for group_name in ("enemy_units", "enemy_structures"):
+            group = getattr(bot, group_name, None)
+            if group is None:
+                continue
+            try:
+                hostiles.extend(list(group))
+            except TypeError:
+                continue
+        tanks = list_enemy_siege_tanks(hostiles)
+        if not tanks:
+            return
+        center = tank_army_centroid(hostiles)
+        if center is None:
+            return
+        own = _centroid(
+            [
+                u
+                for u in (list(getattr(bot, "units", []) or []))
+                if getattr(u, "type_id", None)
+                in (
+                    UnitTypeId.ZERGLING,
+                    UnitTypeId.BANELING,
+                    UnitTypeId.ROACH,
+                )
+            ]
+        ) or _pos(getattr(bot, "start_location", None))
+        posts = tank_vision_ol_posts(center, facing_from=own)
+        if not posts:
+            return
+        ols = self._iter_overlords(bot)
+        if not ols:
+            return
+        nat_tag = self._ol_natural_tag
+        # Prefer non-natural OLs so the expo perch survives.
+        candidates = [
+            ol
+            for ol in ols
+            if nat_tag is None or int(getattr(ol, "tag", -1)) != int(nat_tag)
+        ]
+        if not candidates:
+            candidates = list(ols)
+        for i, ol in enumerate(candidates):
+            dest = posts[i % len(posts)]
+            evade = overlord_evade_ground_aa(bot, ol)
+            if evade is not None:
+                self._move_ol_if_far(bot, ol, evade, thresh=1.0)
+                continue
+            self._move_ol_if_far(bot, ol, dest, thresh=3.0)
+
+    def _keep_overseers_with_army(self, bot: Any) -> None:
+        """
+        L43: keep Overseers with the army, outside enemy anti-air range.
+
+        Follow the army centroid (slightly behind toward home). Never sit in
+        Marine / Stalker / Hydra / turret AA — detection stays useful only if
+        the Overseer lives. Emergency ground-AA evade still peels first.
+        """
+        overs = self._iter_overseers(bot)
+        if not overs:
+            return
+        from src.runtime.stub_combat_controller import (
+            _centroid,
+            _is_army_unit,
+            _is_morphing_baneling,
+            own_army_park_point,
+        )
+
+        army: List[Any] = []
+        units = getattr(bot, "units", None)
+        if units is not None:
+            try:
+                for u in list(units):
+                    if _is_army_unit(u) and not _is_morphing_baneling(u):
+                        army.append(u)
+            except TypeError:
+                army = []
+        army_cen = _centroid(army) if army else None
+        if army_cen is None:
+            army_cen = own_army_park_point(bot) or _pos(
+                getattr(bot, "start_location", None)
+            )
+        if army_cen is None:
+            return
+        home = _pos(getattr(bot, "start_location", None))
+        hostiles: List[Any] = []
+        for group_name in ("enemy_units", "enemy_structures"):
+            group = getattr(bot, group_name, None)
+            if group is None:
+                continue
+            try:
+                hostiles.extend(list(group))
+            except TypeError:
+                continue
+        dest = overseer_army_follow_point(
+            army_cen,
+            home=home if isinstance(home, Point2) else None,
+            hostiles=hostiles,
+        )
+        for ov in overs:
+            evade = overlord_evade_ground_aa(bot, ov)
+            if evade is not None:
+                self._move_ol_if_far(bot, ov, evade, thresh=1.0)
+                continue
+            self._move_ol_if_far(bot, ov, dest, thresh=3.0)
 
     def _ol_by_tag(self, ols: Sequence[Any], tag: Optional[int]) -> Optional[Any]:
         if tag is None:
@@ -1981,6 +2548,7 @@ def _train_cost(unit_type: UnitTypeId) -> tuple:
         UnitTypeId.ROACH: (75, 25, 2),
         UnitTypeId.HYDRALISK: (100, 50, 2),
         UnitTypeId.BANELING: (25, 25, 0),  # morph from zergling; supply already paid
+        UnitTypeId.OVERSEER: (50, 50, 0),  # morph from Overlord; supply already paid
     }
     return table.get(unit_type, (50, 0, 1))
 

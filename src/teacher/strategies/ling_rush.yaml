@@ -3,9 +3,9 @@
 # 2) Spawning Pool immediately after extractor is started
 # 3) 3 drones on gas → bank 100 → Metabolic Boost ASAP
 # 4) First Overlord once pool is started; then Lings (no hard cap)
-# 5) Pool ≥6 Lings, then dive the enemy MAIN for workers (force_forward);
-#    attack drones as soon as any ling reaches them (do not wait for the pack
-#    centroid — but never leave home with a 1–2 ling tip).
+# 5) Pool ≥6 Lings, form up in front of the enemy base (L32), then dive the
+#    MAIN for workers (force_forward); attack drones as soon as any ling
+#    reaches them after the pack commits (never trickle 1–2 from home).
 # 6) Enemy expanded (FE) → stay on the ling flood (no roach/bane switch).
 #    Attack with **all** Lings (no tip-2); compose Lings only (no drone
 #    rebuild/saturate); spend minerals on own expand + Queens + more Lings.
@@ -17,6 +17,9 @@
 # 9) After speed: Queen / inject / natural / drone saturate while the timing
 #    runs; gas OFF until the timing is over.
 # 10) At 100 lings OR after tech switch: 2nd gas, Roach Warren / Baneling Nest
+# 11) Enemy air (any race) + mineral bank (≥500) → Lair → Hydra Den → Hydras
+#     scaled to the air (floor 8 / ceiling 30). Do not open this tech without
+#     a bank — the ling timing stays mineral-first.
 # Wall → bane immediately (timing cannot connect).
 name: ling_rush
 switch:
@@ -291,6 +294,126 @@ goals:
     after:
       ready:
         ROACHWARREN: 1
+    priority: 14
+
+  # --- Anti-air (any race): only with a mineral bank; Lair is required for Den.
+  - id: extractor_anti_air
+    type: have
+    unit: EXTRACTOR
+    count: 2
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+        EXTRACTOR: 1
+    when:
+      enemy_air: true
+      minerals_gte: 500
+      upgrade_started: ZERGLINGMOVEMENTSPEED
+    priority: 11
+
+  # Beats mine_gas_after_speed (0) via highest worker_count among standing gas.
+  - id: mine_gas_anti_air
+    type: mine_gas
+    worker_count: 6
+    after:
+      ready:
+        EXTRACTOR: 2
+    when:
+      enemy_air: true
+      upgrade_started: ZERGLINGMOVEMENTSPEED
+    priority: 39
+
+  - id: lair_anti_air
+    type: have
+    unit: LAIR
+    count: 1
+    after:
+      ready:
+        SPAWNINGPOOL: 1
+    when:
+      enemy_air: true
+      minerals_gte: 500
+      upgrade_started: ZERGLINGMOVEMENTSPEED
+    priority: 11
+
+  # L49: Siege Tanks → Overlord speed ASAP after Lair (vision posts).
+  - id: overlord_speed_vs_tanks
+    type: research
+    upgrade: OVERLORDSPEED
+    after:
+      ready:
+        LAIR: 1
+    when:
+      enemy_siege_tanks: true
+    priority: 10
+
+  # After any Lair (AA path or later): OL speed + DT Overseer.
+  - id: overlord_speed
+    type: research
+    upgrade: OVERLORDSPEED
+    after:
+      ready:
+        LAIR: 1
+    priority: 12
+
+  # L43: cloaked / burrowed → Overseers (1 per 5) + OL speed.
+  - id: overlord_speed_vs_cloak
+    type: research
+    upgrade: OVERLORDSPEED
+    after:
+      ready:
+        LAIR: 1
+    when:
+      enemy_cloak: true
+    priority: 9
+
+  - id: overseer_vs_cloak
+    type: have
+    unit: OVERSEER
+    count: 1
+    count_from: ENEMY_CLOAKED
+    after:
+      ready:
+        LAIR: 1
+        OVERLORD: 1
+    when:
+      enemy_cloak: true
+    priority: 9
+
+  - id: hydra_den
+    type: have
+    unit: HYDRALISKDEN
+    count: 1
+    after:
+      ready:
+        LAIR: 1
+        SPAWNINGPOOL: 1
+    when:
+      enemy_air: true
+      minerals_gte: 500
+    priority: 10
+
+  - id: hydras_anti_air
+    type: have
+    unit: HYDRALISK
+    count: 8
+    count_from: ENEMY_AIR
+    after:
+      ready:
+        HYDRALISKDEN: 1
+    when:
+      enemy_air: true
+    # Beat overlord_speed (12) — AA body count before OL mobility (L44).
+    priority: 11
+
+  - id: army_anti_air
+    type: compose
+    units: [HYDRALISK, ZERGLING]
+    after:
+      ready:
+        HYDRALISKDEN: 1
+    when:
+      enemy_air: true
     priority: 14
 
   # Timing attack: leave once speed is done and 6 Zerglings are out.

@@ -20,10 +20,11 @@ from src.teacher.world_state import WorldState
 
 
 def test_hard_defense_thresholds():
-    # User contract: Zealot / Adept / Marine ball / Roaches force eco switch.
+    # User contract: Zealot / Adept / Marine ball / first Roach force peel.
     assert _enemy_hard_defense_visible({"ZEALOT": 1}) is True
     assert _enemy_hard_defense_visible({"ADEPT": 1}) is True
     assert _enemy_hard_defense_visible({"MARINE": 3}) is True
+    assert _enemy_hard_defense_visible({"ROACH": 1}) is True  # L30: first Roach
     assert _enemy_hard_defense_visible({"ROACH": 2}) is True
     assert _enemy_hard_defense_visible({"STALKER": 2}) is True
     assert _enemy_hard_defense_visible({"RAVAGER": 1}) is True
@@ -31,9 +32,10 @@ def test_hard_defense_thresholds():
     assert _enemy_hard_defense_visible({"SIEGETANKSIEGED": 1}) is True
     # Light screens that must not abort the dive.
     assert _enemy_hard_defense_visible({"MARINE": 2}) is False
-    assert _enemy_hard_defense_visible({"ROACH": 1}) is False
     assert _enemy_hard_defense_visible({"STALKER": 1}) is False
     assert _enemy_hard_defense_visible({}) is False
+    # Roach Warren is not an army count — warren alone must not peel (L30).
+    assert _enemy_hard_defense_visible({"ROACHWARREN": 1}) is False
     # Zerglings alone without own count do not latch (need own_lings for L27).
     assert _enemy_hard_defense_visible({"ZERGLING": 8}) is False
 
@@ -262,6 +264,80 @@ def test_enemy_roach_warren_switches_to_roach_immediately():
     assert result.strategy == "roach_transition"
 
 
+def test_roach_warren_alone_keeps_ling_dive():
+    """L30: warren (even building) switches eco but does not peel with 0 Roaches."""
+    switcher = make_switcher("roach_transition")
+    kernel = TeacherKernel(switcher=switcher)
+    kernel.scout.enemy_roach_warren = True
+    kernel.scout.enemy_hard_defense = False
+    kernel.scout.enemy_army_counts = {}
+    kernel.army_situation = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+        enemy_third=(70.0, 90.0),
+        own_army_power=40.0,
+        enemy_army_power=5.0,
+        enemy_army_counts={},
+        own_ling_count=10,
+    )
+    world = WorldState(
+        minerals=200,
+        vespene=0,
+        larva=4,
+        supply_left=20,
+        unit_counts={"DRONE": 12, "ZERGLING": 10},
+        structure_counts={"HATCHERY": 1, "SPAWNINGPOOL": 1, "EXTRACTOR": 1},
+        townhall_count=1,
+        game_loop=2000,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+    )
+    result = kernel.step(world)
+    assert result.army_intent is not None
+    assert result.army_intent.reason == "ling_worker_pressure"
+    assert result.army_intent.force_forward is True
+    assert enemy_forces_ling_retreat({}) is False
+    assert enemy_forces_ling_retreat({"ROACHWARREN": 1}) is False
+
+
+def test_first_enemy_roach_peels_to_runby():
+    """L30/L3: first visible Roach peels leftover Lings to run-by."""
+    switcher = make_switcher("roach_transition")
+    kernel = TeacherKernel(switcher=switcher)
+    kernel.scout.enemy_roach_warren = True
+    kernel.scout.enemy_army_counts = {"ROACH": 1}
+    kernel.army_situation = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+        enemy_third=(70.0, 90.0),
+        own_army_power=40.0,
+        enemy_army_power=20.0,
+        enemy_army_counts={"ROACH": 1},
+        own_ling_count=10,
+    )
+    world = WorldState(
+        minerals=200,
+        vespene=0,
+        larva=4,
+        supply_left=20,
+        unit_counts={"DRONE": 12, "ZERGLING": 10},
+        structure_counts={"HATCHERY": 1, "SPAWNINGPOOL": 1, "EXTRACTOR": 1},
+        townhall_count=1,
+        game_loop=2000,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+    )
+    result = kernel.step(world)
+    assert result.army_intent is not None
+    assert result.army_intent.reason == "ling_runby_split"
+    assert result.army_intent.force_forward is False
+    assert enemy_forces_ling_retreat({"ROACH": 1}) is True
+
+
 def test_update_scout_latches_enemy_roach_warren():
     """L30: visible ROACHWARREN latches the eco-switch flag."""
     warren = SimpleNamespace(type_id=SimpleNamespace(name="ROACHWARREN"))
@@ -276,6 +352,8 @@ def test_update_scout_latches_enemy_roach_warren():
     scout = update_scout_from_bot(ScoutBlackboard(enemy_race="Zerg"), bot)
     assert scout.enemy_roach_warren is True
     assert "ROACHWARREN" in scout.visible_structure_types
+    # Building warren must not latch hard_defense / peel by itself.
+    assert scout.enemy_hard_defense is False
 
 
 def test_hard_defense_switches_without_timing_wave():

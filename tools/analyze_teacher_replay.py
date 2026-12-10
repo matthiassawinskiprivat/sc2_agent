@@ -37,6 +37,9 @@ IDLE_WITH_ARMY_S = 30.0
 IDLE_MIN_ARMY = 12
 # Soft mineral saturation used by SpeedMiningController (gas separate).
 MAX_MINERAL_WORKERS_PER_BASE = 16
+# E4: local field nearly empty (matches mining_controller._LOW_MINERAL_FIELD).
+LOW_MINERAL_FIELD = 100.0
+DEPLETED_NO_EXPAND_S = 45.0
 # Flag when average idle workers stay this high for this long.
 IDLE_WORKERS_S = 45.0
 IDLE_WORKERS_MIN = 6
@@ -44,10 +47,23 @@ IDLE_WORKERS_MIN = 6
 UNPRODUCTIVE_WORKERS_S = 30.0
 UNPRODUCTIVE_WORKERS_MIN = 4
 SURPLUS_WORKERS_MARGIN = 4  # above 16*bases + gas allowance
+# Drones parked at a still-building Hatch while ready mains under-mine (E2).
+BUILDING_HATCH_WORKER_RADIUS = 12.0
+PREMATURE_EXPAND_MIN_WORKERS = 2
+PREMATURE_EXPAND_S = 15.0
+# Soft underfill: below this mineral miners per ready base while expo morphs.
+PREMATURE_EXPAND_READY_MINERS_PER_BASE = 12
 # Bank skew: floating one resource while the other is near empty.
 BANK_SKEW_S = 45.0
 BANK_HIGH = 400
 BANK_LOW = 75
+# Dual floating bank (both high) — spending failure; skew flags miss this.
+FLOATING_BANK_S = 45.0
+FLOATING_BANK_MINERALS = 1500
+FLOATING_BANK_GAS = 800
+# End-game / peak red flag even without a long sustained window.
+FLOATING_BANK_PEAK_MINERALS = 3000
+FLOATING_BANK_PEAK_GAS = 1500
 # Mid-game tech expected once gas is flowing / army is large.
 TECH_CHECK_T = 240.0  # 4:00
 NO_ATTACK_ARMY = 12
@@ -68,9 +84,19 @@ _DUAL_GAS_STALL_S = 45.0
 _HOME_RAID_RADIUS = 14.0  # match StubCombatController home-guard contact
 _HOME_GUARD_SOFT_LOCK_S = 8.0
 _HOME_GUARD_MOVE_ONLY_MIN = 2
+# L32 Torches: early ling pack soft-locked on move below enemy ramp under bio.
+_APPROACH_MAIN_MIN = 16.0  # outside the mineral line / deep main
+_APPROACH_MAIN_MAX = 50.0  # still on the approach / staging ring
+_STAGING_SOFT_LOCK_MIN_DIVERS = 4
+_STAGING_SOFT_LOCK_S = 6.0
+_STAGING_SOFT_LOCK_EARLY_T = 300.0
+_STAGING_SOFT_LOCK_OWN_HP = 40.0
+_STAGING_SOFT_LOCK_ENEMY_HP_MAX = 5.0
 _CLAWS_UNUSED_HP_LOST = 200.0
 _CLAWS_UNUSED_MIN_ROACHES = 8
 _TIP12_ROACH_WAVE = 20
+_L34_PUSH_ROACHES = 12
+_L34_AIR_TYPES = frozenset({"MUTALISK", "BROODLORD", "CORRUPTOR", "VIPER"})
 
 DEFAULT_REPLAY_DIR = ROOT / "replays" / "teacher_matrix"
 DEFAULT_OUT_DIR = ROOT / "artifacts" / "teacher_matrix" / "combat"
@@ -131,6 +157,15 @@ class Sample:
     home_raid_enemies: int = 0
     # Surface Roaches with move-only orders during a home raid (soft-lock).
     home_raid_roaches_move_only: int = 0
+    # L32: Lings/Banelings on move-only near enemy main while under fire
+    # (staging / ramp soft-lock — Torches HG Marine free-shots).
+    approach_dive_move_only_under_fire: int = 0
+    # Ready vs still-building townhalls (E2 unfinished-expo mining waste).
+    ready_bases: int = 0
+    building_bases: int = 0
+    workers_at_building_hatch: int = 0
+    # Min remaining contents on local mineral patches (E4 depleted-field).
+    min_local_minerals: Optional[float] = None
 
 
 @dataclass
@@ -185,6 +220,9 @@ _TEACHER_INTENT_EVENT_RE = re.compile(
     r"hard defense\s*→\s*tech switch|"
     r"army crushed\s*→\s*tech switch|"
     r"enemy Roach Warren spotted|"
+    r"DT spotted|"
+    r"cloak/burrow spotted|"
+    r"siege tanks|"
     r"timing wave sent|"
     r"enemy main cleared|"
     r"enemy wall detected"
@@ -194,6 +232,15 @@ _TEACHER_INTENT_EVENT_RE = re.compile(
 # Executor tech stalls mirrored via TeacherExecutor._intent_warn.
 _TEACHER_BUILD_FAIL_RE = re.compile(
     r"^no\s+(?P<fail>placement|builder)\s*(?:→|->)\s*(?P<structure>\S+)\s*$",
+    re.IGNORECASE,
+)
+# BO phase gates ("block HATCHERY 3rd — …") and Baneling morph stalls.
+_TEACHER_BO_BLOCK_RE = re.compile(
+    r"^block\s+(?P<body>.+?)\s*(?:—|-)\s*(?P<reason>.+)\s*$",
+    re.IGNORECASE,
+)
+_TEACHER_BANELING_MORPH_FAIL_RE = re.compile(
+    r"^baneling morph issued 0/(?P<n>\d+).*ability_id=(?P<ability>\d+)",
     re.IGNORECASE,
 )
 
@@ -211,12 +258,14 @@ _COMBAT_REASON_LABEL_TO_KEY = {
     "flooding main after FE cleared": "ling_flood_continue_main",
     "run-by (2 scout + off-path pack)": "ling_runby_split",
     "defending home": "home_under_attack",
+    "drone militia all-in": "drone_militia_defend",
     "mopping up": "enemy_main_cleared",
     "harassing expo": "unprotected_expo",
     "pushing main": "superior_push_main",
     "timing push main": "timing_push_main",
     "holding (not superior)": "attack_gated_not_superior",
     "holding main ramp": "defend_gate_hold_ramp",
+    "holding home park": "defend_gate_hold_ramp",
     "no combat gate": "no_combat_gate",
 }
 
@@ -281,6 +330,9 @@ def parse_teacher_intent_event_chat(message: str) -> Optional[Dict[str, Any]]:
         "hard defense → tech switch": "hard_defense",
         "army crushed → tech switch": "army_crushed",
         "enemy roach warren spotted": "enemy_roach_warren",
+        "dt spotted": "enemy_dark_templar",
+        "cloak/burrow spotted": "enemy_cloak",
+        "siege tanks": "enemy_siege_tanks",
         "timing wave sent": "timing_wave_sent",
         "enemy main cleared": "enemy_main_cleared",
         "enemy wall detected": "enemy_wall",
@@ -322,6 +374,32 @@ def parse_teacher_build_fail_chat(message: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def parse_teacher_bo_block_chat(message: str) -> Optional[Dict[str, Any]]:
+    """Parse executor BO-phase block / Baneling morph stall chat lines."""
+    msg = (message or "").strip()
+    m = _TEACHER_BO_BLOCK_RE.match(msg)
+    if m:
+        body = re.sub(r"\s+", " ", m.group("body").strip())
+        reason = (m.group("reason") or "").strip()
+        reason_key = _reason_label_to_key(f"block {body} {reason}") or "bo_block"
+        return {
+            "kind": "bo_block",
+            "body": body,
+            "reason": reason,
+            "reason_key": reason_key,
+        }
+    m = _TEACHER_BANELING_MORPH_FAIL_RE.match(msg)
+    if m:
+        return {
+            "kind": "bo_block",
+            "body": "BANELING_MORPH",
+            "reason": f"issued 0/{m.group('n')}",
+            "ability_id": int(m.group("ability")),
+            "reason_key": "baneling_morph_issued_zero",
+        }
+    return None
+
+
 def parse_teacher_chat(message: str) -> Optional[Dict[str, Any]]:
     """Best-effort parse of any Teacher analysis-oriented chat line."""
     return (
@@ -329,6 +407,7 @@ def parse_teacher_chat(message: str) -> Optional[Dict[str, Any]]:
         or parse_teacher_switch_chat(message)
         or parse_teacher_intent_event_chat(message)
         or parse_teacher_build_fail_chat(message)
+        or parse_teacher_bo_block_chat(message)
     )
 
 
@@ -508,6 +587,31 @@ def diagnose_chat(
         ):
             flags.append("chat_tip12_blocks_roach_push")
             break
+    # L34: Roach push → home_under_attack while enemy air is up (Ultralove Mutas).
+    saw_roach_push = False
+    for row in combat_rows:
+        key = str(row.get("reason_key") or "")
+        if key in (
+            "superior_push_main",
+            "timing_push_main",
+            "crush_push_main",
+            "supply_blocked_push",
+        ) or key.startswith("superior_push") or key.startswith("timing_push"):
+            saw_roach_push = True
+            continue
+        if not saw_roach_push:
+            continue
+        if key != "home_under_attack":
+            continue
+        near = _sample_near_t(samples, float(row.get("t") or 0.0))
+        if near is None:
+            continue
+        if roach_count(near.own_comp) < int(_L34_PUSH_ROACHES):
+            continue
+        enemy = near.enemy_comp or {}
+        if any(int(enemy.get(t, 0) or 0) > 0 for t in _L34_AIR_TYPES):
+            flags.append("chat_roach_push_recalled_vs_air")
+            break
     # Tech placement / builder stalls from executor intent chat.
     placement_structs = {
         str(r.get("structure") or "").upper()
@@ -527,6 +631,16 @@ def diagnose_chat(
         flags.append("chat_nest_builder_fail")
     if "ROACHWARREN" in builder_structs:
         flags.append("chat_warren_builder_fail")
+    # BO-phase gates mirrored via `_intent_warn` (3rd Hatch / Lair / warren).
+    bo_bodies = {
+        str(r.get("body") or "").upper()
+        for r in intent
+        if r.get("kind") == "bo_block"
+    }
+    if any(b.startswith("HATCHERY") and "3RD" in b for b in bo_bodies):
+        flags.append("chat_third_hatch_blocked")
+    if any(r.get("reason_key") == "baneling_morph_issued_zero" for r in intent):
+        flags.append("chat_baneling_morph_issued_zero")
     return flags
 
 
@@ -622,13 +736,18 @@ def analyze_post_switch_expand(
     }
 
     flags: List[str] = []
-    # Droned instead of banking/expanding: grew workers on 1-base for a while.
+    # Droned instead of banking/expanding: grew *past* the ~12 pause on 1-base.
+    # Growing 10→12 while banking 300 for the Hatch is the PRE_EXPAND contract
+    # — do not flag that as a stall.
     if (
         one_base_s >= _POST_SWITCH_ONE_BASE_S
         and drones_gained >= _POST_SWITCH_DRONES_GAINED
+        and peak_drones > int(_PRE_EXPAND_DRONE_CAP)
     ):
         flags.append("post_switch_drone_before_expand")
-    if peak_drones > int(_PRE_EXPAND_DRONE_CAP):
+    # Overshoot: kept training past the pause *after* the switch (inherited
+    # 14 from ling_rush with +0 gained is not a post-switch drone flood).
+    if peak_drones > int(_PRE_EXPAND_DRONE_CAP) and drones_gained >= 1:
         flags.append("post_switch_drone_overshoot")
     if gas_s >= _POST_SWITCH_GAS_BEFORE_EXPAND_S:
         flags.append("post_switch_gas_before_expand")
@@ -694,6 +813,54 @@ def is_own_townhall(unit: Any) -> bool:
         "ORBITALCOMMAND",
         "PLANETARYFORTRESS",
     }
+
+
+def townhall_is_ready(unit: Any) -> bool:
+    """Finished Hatch/CC/Nexus that can accept mineral returns."""
+    ready = getattr(unit, "is_ready", None)
+    if ready is False:
+        return False
+    if ready is True:
+        return True
+    bp = getattr(unit, "build_progress", None)
+    if isinstance(bp, (int, float)) and not isinstance(bp, bool):
+        try:
+            return float(bp) >= 1.0 - 1e-6
+        except (TypeError, ValueError):
+            return True
+    return True
+
+
+def count_workers_at_building_hatch(
+    workers: Sequence[Any],
+    building_halls: Sequence[Any],
+    *,
+    radius: float = BUILDING_HATCH_WORKER_RADIUS,
+) -> int:
+    """Workers standing / waiting within ``radius`` of an unfinished townhall."""
+    if not workers or not building_halls:
+        return 0
+    n = 0
+    for w in workers:
+        wpos = getattr(w, "position", None)
+        if wpos is None:
+            continue
+        for th in building_halls:
+            thpos = getattr(th, "position", None)
+            if thpos is None:
+                continue
+            try:
+                if float(w.distance_to(th)) <= float(radius):
+                    n += 1
+                    break
+            except (TypeError, ValueError):
+                try:
+                    if float(wpos.distance_to(thpos)) <= float(radius):
+                        n += 1
+                        break
+                except (TypeError, ValueError):
+                    continue
+    return n
 
 
 def worker_is_idle(unit: Any) -> bool:
@@ -895,6 +1062,64 @@ def count_home_raid_roaches_move_only(
         if type_name(u) == "ROACHBURROWED" or bool(getattr(u, "is_burrowed", False)):
             continue
         if not unit_orders_are_move_only(u):
+            continue
+        try:
+            if any(float(u.distance_to(e)) <= contact_radius for e in enemies):
+                n += 1
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return n
+
+
+_DIVE_BODY_NAMES = frozenset(
+    {
+        "ZERGLING",
+        "ZERGLINGBURROWED",
+        "BANELING",
+        "BANELINGBURROWED",
+    }
+)
+
+
+def is_force_forward_diver(unit: Any) -> bool:
+    """Ling / Baneling bodies that join the early worker dive (L32)."""
+    return type_name(unit) in _DIVE_BODY_NAMES
+
+
+def count_approach_dive_move_only_under_fire(
+    divers: Sequence[Any],
+    enemies: Sequence[Any],
+    enemy_main_xy: Optional[Tuple[float, float]],
+    *,
+    contact_radius: float = CONTACT_RADIUS,
+    main_min: float = _APPROACH_MAIN_MIN,
+    main_max: float = _APPROACH_MAIN_MAX,
+) -> int:
+    """
+    L32 Torches pattern: dive bodies on move-only below the enemy ramp
+    while enemy combat already has them in contact (free shots, no attack).
+    """
+    if not divers or not enemies or enemy_main_xy is None:
+        return 0
+    try:
+        ex = float(enemy_main_xy[0])
+        ey = float(enemy_main_xy[1])
+    except (TypeError, ValueError, IndexError):
+        return 0
+    n = 0
+    for u in divers:
+        if not is_force_forward_diver(u):
+            continue
+        if not unit_orders_are_move_only(u):
+            continue
+        pos = getattr(u, "position", None)
+        if pos is None:
+            continue
+        try:
+            d_main = math.hypot(float(pos.x) - ex, float(pos.y) - ey)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if d_main < float(main_min) or d_main > float(main_max):
             continue
         try:
             if any(float(u.distance_to(e)) <= contact_radius for e in enemies):
@@ -1134,6 +1359,30 @@ def idle_workers_seconds(samples: Sequence[Sample]) -> float:
     return total
 
 
+def premature_expand_mining_seconds(samples: Sequence[Sample]) -> float:
+    """
+    Seconds with drones at an unfinished Hatch while ready lines under-mine.
+
+    E2 / resource efficiency: morphing expos must not pull workers off an
+    unsaturated ready main.
+    """
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        building = int(getattr(a, "building_bases", 0) or 0)
+        ready = int(getattr(a, "ready_bases", 0) or 0)
+        at_build = int(getattr(a, "workers_at_building_hatch", 0) or 0)
+        on_mins = int(getattr(a, "workers_on_minerals", 0) or 0)
+        if building < 1 or ready < 1:
+            continue
+        if at_build < PREMATURE_EXPAND_MIN_WORKERS:
+            continue
+        # Ready line still has clear open seats.
+        if on_mins >= int(ready) * int(PREMATURE_EXPAND_READY_MINERS_PER_BASE):
+            continue
+        total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
 def unproductive_workers_seconds(samples: Sequence[Sample]) -> float:
     """Cumulative time with many non-mining workers (idle or wandering)."""
     if len(samples) < 2:
@@ -1185,6 +1434,105 @@ def bank_skew_seconds(
         if hi >= BANK_HIGH and lo <= BANK_LOW:
             total += max(0.0, float(b.t) - float(a.t))
     return total
+
+
+def floating_bank_seconds(samples: Sequence[Sample]) -> float:
+    """
+    Seconds with **both** mineral and gas banks high (spend failure).
+
+    Skew flags only catch one-sided banks. Dual float (e.g. 2700/1600 at
+    10:00) is a top-priority economy red flag — larva/tech/expand stalled.
+    """
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        if int(a.minerals) >= FLOATING_BANK_MINERALS and int(a.vespene) >= FLOATING_BANK_GAS:
+            total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+def floating_bank_peak_trip(samples: Sequence[Sample]) -> bool:
+    """True when peak banks both hit catastrophic levels (end-game dump fail)."""
+    if not samples:
+        return False
+    peak_m = max((int(s.minerals) for s in samples), default=0)
+    peak_g = max((int(s.vespene) for s in samples), default=0)
+    return peak_m >= FLOATING_BANK_PEAK_MINERALS and peak_g >= FLOATING_BANK_PEAK_GAS
+
+
+# Hatch cost — used by depleted_no_expand (keep in sync with economy planner).
+_HATCHERY_COST_FOR_FLAG = 300
+
+
+def depleted_no_expand_seconds(samples: Sequence[Sample]) -> float:
+    """
+    Seconds with a dying local mineral line while stuck on ≤2 bases.
+
+    E4: SC2 'Mineral field depleted' / field &lt; ~100 must force a Hatch — not
+    sit on 2-base with a mineral bank (Ultralove contain).
+    """
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        if int(a.own_bases) > 2:
+            continue
+        if int(a.minerals) < int(_HATCHERY_COST_FOR_FLAG):
+            continue
+        raw = getattr(a, "min_local_minerals", None)
+        if raw is None:
+            continue
+        try:
+            if float(raw) >= float(LOW_MINERAL_FIELD):
+                continue
+        except (TypeError, ValueError):
+            continue
+        total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+def min_local_mineral_contents(
+    mineral_field: Sequence[Any],
+    townhalls: Sequence[Any],
+    *,
+    radius: float = 15.0,
+) -> Optional[float]:
+    """Lowest remaining contents among patches near any townhall."""
+    if not mineral_field or not townhalls:
+        return None
+    best: Optional[float] = None
+    for m in mineral_field:
+        raw = getattr(m, "mineral_contents", None)
+        if raw is None:
+            continue
+        try:
+            contents = float(raw)
+        except (TypeError, ValueError):
+            continue
+        mpos = getattr(m, "position", None)
+        if mpos is None:
+            continue
+        near = False
+        for th in townhalls:
+            thpos = getattr(th, "position", None)
+            if thpos is None:
+                continue
+            try:
+                if float(m.distance_to(th)) <= float(radius):
+                    near = True
+                    break
+            except (TypeError, ValueError):
+                try:
+                    if float(mpos.distance_to(thpos)) <= float(radius):
+                        near = True
+                        break
+                except (TypeError, ValueError):
+                    continue
+        if not near:
+            continue
+        best = contents if best is None else min(best, contents)
+    return best
 
 
 def missing_midgame_tech(samples: Sequence[Sample]) -> List[str]:
@@ -1246,16 +1594,21 @@ def _baneling_count(comp: Optional[Dict[str, int]]) -> int:
 def baneling_morph_stall_seconds(samples: Sequence[Sample]) -> float:
     """
     Seconds where Baneling Nest is present, banks can pay a morph, army is
-    online, and **zero** Banelings exist.
+    online, **Centrifugal Hooks is done**, and **zero** Banelings exist.
 
-    Catches the Power-replay failure mode: nest finishes, gas climbs to
-    hundreds, pure ling army, morph ability id wrong / cancelled → never a
-    Baneling. Distinct from ``missing_gas_tech`` (no nest at all).
+    Catches the Power-replay failure mode: nest finishes, Hooks done, gas
+    climbs to hundreds, pure ling army, morph ability id wrong / cancelled →
+    never a Baneling. Distinct from ``missing_gas_tech`` (no nest at all) and
+    from intentional pre-Hooks gas save (**L40**).
     """
     total = 0.0
     for a, b in zip(samples, samples[1:]):
         structs = dict(a.structures or {})
         if int(structs.get("BANELINGNEST", 0) or 0) < 1:
+            continue
+        # L40: morph is gated until Hooks — do not flag the save-gas window.
+        ups = sample_upgrades(a)
+        if "CENTRIFICALHOOKS" not in ups and "CENTRIFUGALHOOKS" not in ups:
             continue
         if _baneling_count(a.own_comp) > 0:
             continue
@@ -1276,10 +1629,11 @@ _FLAG_HINTS: Dict[str, str] = {
         "bane/roach transition BUILD path stalled."
     ),
     "baneling_morph_stall": (
-        "Baneling Nest up with morph-affordable banks and army, but zero "
-        "Banelings for ≥45s — check live morph ability id "
+        "Baneling Nest + Centrifugal Hooks done, morph-affordable banks and "
+        "army, but zero Banelings for ≥45s — check live morph ability id "
         "(`_resolve_baneling_morph_ability_id`) and combat morph latch "
-        "(stale burnysc2 4121 vs live 4119 was the Power-replay bug)."
+        "(stale burnysc2 4121 vs live 4119 was the Power-replay bug). "
+        "Pre-Hooks zero Banelings is intentional (L40)."
     ),
     "missing_pool": "Spawning Pool missing late with gas online — opening BO broke.",
     "chat_nest_placement_fail": (
@@ -1297,6 +1651,45 @@ _FLAG_HINTS: Dict[str, str] = {
     "chat_warren_builder_fail": (
         "Teacher chat: `no builder → ROACHWARREN` — no free drone to start "
         "the warren."
+    ),
+    "chat_third_hatch_blocked": (
+        "Teacher chat: `block HATCHERY 3rd — …` — executor refused a 3rd "
+        "Hatch before warren / 20 Roaches / Lair (ARMY_TECH). Persistent "
+        "spam after Lair is morphing used to mean planner/executor mismatch "
+        "(pending Lair / burrowed Roaches)."
+    ),
+    "chat_baneling_morph_issued_zero": (
+        "Teacher chat: Baneling morph issued 0/N with nest + bank — live "
+        "ability id / morph path failed that frame."
+    ),
+    "chat_roach_push_recalled_vs_air": (
+        "L34: combat chat went from Roach PUSH to home_under_attack while "
+        "≥12 Roaches and enemy Mutas / Brood Lords were up — the ball walked "
+        "home for air it cannot shoot. Keep PUSH + burrow-split (L35/L36); "
+        "Queens / home guards clear locally."
+    ),
+    "premature_expand_mining": (
+        "Drones at a still-building Hatch while ready bases are under-saturated "
+        "(E2). Unfinished expo ≠ local seats — keep mining the ready main until "
+        "the Hatch finishes (`_iter_townhalls` ready-only)."
+    ),
+    "floating_bank": (
+        "Both mineral and gas banks floated high (spend failure). Skew flags "
+        "miss this. Usual cause: MINERAL_SATURATE held PRIMARY/DRONE-only so "
+        "Glial/Roaches never spent gas — soft-complete stranded dual banks "
+        "(`mineral_saturate_soft_done`). Spending resources is top priority."
+    ),
+    "depleted_no_expand": (
+        "Local mineral field nearly empty (E4 / SC2 'Mineral field depleted') "
+        "while stuck on ≤2 bases with Hatch minerals in the bank. Replacement "
+        "expand must beat drone-cap / contain 3rd-pre-ARMY_TECH holds."
+    ),
+    "force_forward_staging_soft_lock": (
+        "L32: early Ling/Baneling pack took free shots on the approach "
+        "(below enemy ramp / staging) while stuck on move-only orders — "
+        "classic Torches HG Marine bleed. Form-up must open / return fire "
+        "when under fire with a dive-sized pack; do not soft-lock "
+        "`move(staging)` under bio."
     ),
 }
 
@@ -1485,6 +1878,75 @@ def home_guard_move_soft_lock_seconds(samples: Sequence[Sample]) -> float:
     return total
 
 
+def force_forward_staging_soft_lock_seconds(samples: Sequence[Sample]) -> float:
+    """
+    L32: early approach with ≥N Lings/Banelings move-only under enemy fire.
+
+    Torches / HG mains: form-up ``move(staging)`` soft-lock below the ramp
+    while a Marine shoots — army bleeds without attacking.
+    """
+    if len(samples) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(samples, samples[1:]):
+        if float(a.t) > _STAGING_SOFT_LOCK_EARLY_T:
+            continue
+        if int(getattr(a, "approach_dive_move_only_under_fire", 0) or 0) < (
+            _STAGING_SOFT_LOCK_MIN_DIVERS
+        ):
+            continue
+        total += max(0.0, float(b.t) - float(a.t))
+    return total
+
+
+def diagnose_force_forward_staging_soft_lock(
+    samples: Sequence[Sample], engagements: Sequence[Engagement]
+) -> List[str]:
+    """
+    Flag L32 ramp / staging soft-lock (Torches Marine free-shots).
+
+    Fires on sustained move-only-under-fire samples, or an early ling
+    engagement that bleeds HP while dealing almost none near the enemy main.
+    """
+    if force_forward_staging_soft_lock_seconds(samples) >= _STAGING_SOFT_LOCK_S:
+        return ["force_forward_staging_soft_lock"]
+    for e in engagements:
+        if float(e.start_t) > _STAGING_SOFT_LOCK_EARLY_T:
+            continue
+        ling_n = int((e.own_comp_start or {}).get("ZERGLING", 0) or 0) + int(
+            (e.own_comp_peak or {}).get("ZERGLING", 0) or 0
+        )
+        bane_n = int((e.own_comp_start or {}).get("BANELING", 0) or 0) + int(
+            (e.own_comp_peak or {}).get("BANELING", 0) or 0
+        )
+        if ling_n + bane_n < 6:
+            continue
+        if float(e.own_hp_lost) < _STAGING_SOFT_LOCK_OWN_HP:
+            continue
+        if float(e.enemy_hp_lost) > _STAGING_SOFT_LOCK_ENEMY_HP_MAX:
+            continue
+        window = [
+            s
+            for s in samples
+            if float(e.start_t) - 1.0 <= float(s.t) <= float(e.end_t) + 1.0
+        ]
+        if any(
+            int(getattr(s, "approach_dive_move_only_under_fire", 0) or 0)
+            >= _STAGING_SOFT_LOCK_MIN_DIVERS
+            for s in window
+        ):
+            return ["force_forward_staging_soft_lock"]
+        # Fallback when order sampling missed: one-sided early bleed on the
+        # approach band (16–50 from enemy main).
+        if any(
+            (d := getattr(s, "dist_to_enemy_main", None)) is not None
+            and _APPROACH_MAIN_MIN <= float(d) <= _APPROACH_MAIN_MAX
+            for s in window
+        ):
+            return ["force_forward_staging_soft_lock"]
+    return []
+
+
 def diagnose_tunneling_claws(
     samples: Sequence[Sample], engagements: Sequence[Engagement]
 ) -> List[str]:
@@ -1532,6 +1994,8 @@ def diagnose_game(
     if unprod_s >= UNPRODUCTIVE_WORKERS_S:
         # Includes move-to-hatch wanderers that ``idle_workers`` misses.
         flags.append("unproductive_workers")
+    if premature_expand_mining_seconds(samples) >= PREMATURE_EXPAND_S:
+        flags.append("premature_expand_mining")
     if peak_surplus_workers(samples) >= IDLE_WORKERS_MIN:
         flags.append("surplus_workers")
     # Stalled on ≤2 bases while floating a big worker count late game.
@@ -1543,6 +2007,13 @@ def diagnose_game(
         flags.append("bank_gas_starved")  # gas bank, no minerals to spend
     if bank_skew_seconds(samples, gas_heavy=False) >= BANK_SKEW_S:
         flags.append("bank_minerals_starved")  # mineral bank, no gas
+    if (
+        floating_bank_seconds(samples) >= FLOATING_BANK_S
+        or floating_bank_peak_trip(samples)
+    ):
+        flags.append("floating_bank")
+    if depleted_no_expand_seconds(samples) >= DEPLETED_NO_EXPAND_S:
+        flags.append("depleted_no_expand")
     if gas_oversaturated_seconds(samples) >= _GAS_OVERSAT_S:
         flags.append("gas_oversaturated")  # >3 drones / extractor
     if gas_undersaturated_seconds(samples) >= _GAS_UNDERSAT_S:
@@ -1557,6 +2028,9 @@ def diagnose_game(
         flags.append("dual_gas_stall")
     if home_guard_move_soft_lock_seconds(samples) >= _HOME_GUARD_SOFT_LOCK_S:
         flags.append("home_guard_move_soft_lock")
+    for f in diagnose_force_forward_staging_soft_lock(samples, engagements):
+        if f not in flags:
+            flags.append(f)
     for f in diagnose_tunneling_claws(samples, engagements):
         if f not in flags:
             flags.append(f)
@@ -1654,8 +2128,15 @@ def write_report(
         "idle_with_army_s": idle_s,
         "idle_workers_s": idle_w_s,
         "unproductive_workers_s": unprod_s,
+        "premature_expand_mining_s": round(
+            premature_expand_mining_seconds(samples), 1
+        ),
         "peak_idle_workers": peak_idle_w,
         "peak_unproductive_workers": peak_unprod,
+        "peak_workers_at_building_hatch": max(
+            (int(getattr(s, "workers_at_building_hatch", 0) or 0) for s in samples),
+            default=0,
+        ),
         "peak_workers": peak_workers,
         "peak_surplus_workers": surplus,
         "peak_workers_on_gas": peak_on_gas,
@@ -1671,6 +2152,9 @@ def write_report(
         "home_guard_move_soft_lock_s": round(
             home_guard_move_soft_lock_seconds(samples), 1
         ),
+        "force_forward_staging_soft_lock_s": round(
+            force_forward_staging_soft_lock_seconds(samples), 1
+        ),
         "peak_burrowed_roaches": peak_burrowed,
         "final_upgrades": final_ups,
         "max_bases": bases,
@@ -1678,6 +2162,16 @@ def write_report(
         "peak_vespene": peak_gas,
         "bank_gas_starved_s": gas_skew_s,
         "bank_minerals_starved_s": min_skew_s,
+        "floating_bank_s": round(floating_bank_seconds(samples), 1),
+        "depleted_no_expand_s": round(depleted_no_expand_seconds(samples), 1),
+        "min_local_minerals_nadir": min(
+            (
+                float(s.min_local_minerals)
+                for s in samples
+                if getattr(s, "min_local_minerals", None) is not None
+            ),
+            default=None,
+        ),
         "final_structures": last_structs,
         "no_attack_s": round(no_attack_pressure_seconds(samples), 1),
         "no_scout_s": round(no_scout_seconds(samples), 1),
@@ -1701,6 +2195,8 @@ def write_report(
         f"- idle_workers: **{idle_w_s}s** (peak idle {peak_idle_w})",
         f"- unproductive_workers: **{unprod_s}s** "
         f"(peak {peak_unprod} — idle + wandering)",
+        f"- premature_expand_mining: **{report['premature_expand_mining_s']}s** "
+        f"(peak {report['peak_workers_at_building_hatch']} at unfinished Hatch)",
         f"- workers / bases: **{peak_workers}** / **{bases}** "
         f"(surplus vs 16+gas/base: {surplus})",
         f"- gas mining: peak **{peak_on_gas}** on gas / **{peak_ext}** extractors "
@@ -1709,9 +2205,14 @@ def write_report(
         f"G14 bleed {report['gas_bleed_with_mineral_bank_s']}s, "
         f"dual-gas stall {report['dual_gas_stall_s']}s)",
         f"- bank: peak **{peak_mins}m / {peak_gas}g** "
-        f"(gas-starved {gas_skew_s}s, mineral-starved {min_skew_s}s)",
+        f"(gas-starved {gas_skew_s}s, mineral-starved {min_skew_s}s, "
+        f"floating both {report['floating_bank_s']}s)",
+        f"- depleted_no_expand: **{report['depleted_no_expand_s']}s** "
+        f"(local mineral nadir {report['min_local_minerals_nadir']})",
         f"- claws / home-guard: peak burrowed Roaches **{peak_burrowed}**, "
         f"move soft-lock **{report['home_guard_move_soft_lock_s']}s**, "
+        f"L32 staging soft-lock "
+        f"**{report.get('force_forward_staging_soft_lock_s', 0.0)}s**, "
         f"upgrades@end `{final_ups}`",
         f"- structures@end: `{last_structs}`",
         f"- no_attack / no_scout: **{report['no_attack_s']}s** / "
@@ -2000,6 +2501,31 @@ def analyze_replay_with_sc2(
                     for u in list(getattr(self, "structures", []) or [])
                     if is_own_townhall(u)
                 ]
+            # Also catch incomplete hatches that live only under structures.
+            struct_halls = [
+                u
+                for u in list(getattr(self, "structures", []) or [])
+                if is_own_townhall(u)
+            ]
+            hall_by_tag: Dict[int, Any] = {}
+            for u in list(bases) + struct_halls:
+                tag = getattr(u, "tag", None)
+                if tag is None:
+                    continue
+                try:
+                    hall_by_tag[int(tag)] = u
+                except (TypeError, ValueError):
+                    continue
+            all_halls = list(hall_by_tag.values()) or list(bases)
+            ready_halls = [u for u in all_halls if townhall_is_ready(u)]
+            building_halls = [u for u in all_halls if not townhall_is_ready(u)]
+            workers_at_build = count_workers_at_building_hatch(
+                workers, building_halls
+            )
+            min_local_mins = min_local_mineral_contents(
+                list(getattr(self, "mineral_field", None) or []),
+                ready_halls or all_halls,
+            )
             idle_w = sum(1 for w in workers if worker_is_idle(w))
             unprod_w = sum(1 for w in workers if worker_is_unproductive(w))
             minerals = int(getattr(self, "minerals", 0) or 0)
@@ -2025,6 +2551,12 @@ def analyze_replay_with_sc2(
                 count_home_raid_roaches_move_only(surface_roaches, enemy_combat)
                 if home_raid_n > 0
                 else 0
+            )
+            dive_bodies = [u for u in own_army if is_force_forward_diver(u)]
+            approach_move_under_fire = count_approach_dive_move_only_under_fire(
+                dive_bodies,
+                enemy_combat,
+                enemy_main[0] if enemy_main else None,
             )
 
             struct_counts: Dict[str, int] = {}
@@ -2107,7 +2639,7 @@ def analyze_replay_with_sc2(
                 own_army_n=len(own_army),
                 enemy_combat_n=len(enemy_combat),
                 own_workers=len(workers),
-                own_bases=len(bases),
+                own_bases=len(all_halls),
                 idle_workers=idle_w,
                 own_comp=composition(own_army),
                 enemy_comp=composition(enemy_combat),
@@ -2136,6 +2668,15 @@ def analyze_replay_with_sc2(
                 burrowed_roaches=burrowed_roaches,
                 home_raid_enemies=home_raid_n,
                 home_raid_roaches_move_only=home_move_only,
+                approach_dive_move_only_under_fire=approach_move_under_fire,
+                ready_bases=len(ready_halls),
+                building_bases=len(building_halls),
+                workers_at_building_hatch=workers_at_build,
+                min_local_minerals=(
+                    round(float(min_local_mins), 1)
+                    if min_local_mins is not None
+                    else None
+                ),
             )
             samples.append(sample)
 
@@ -2148,6 +2689,10 @@ def analyze_replay_with_sc2(
                         "enemy_combat": sample.enemy_combat_n,
                         "own_workers": sample.own_workers,
                         "own_bases": sample.own_bases,
+                        "ready_bases": sample.ready_bases,
+                        "building_bases": sample.building_bases,
+                        "workers_at_building_hatch": workers_at_build,
+                        "min_local_minerals": sample.min_local_minerals,
                         "idle_workers": sample.idle_workers,
                         "unproductive_workers": unprod_w,
                         "workers_on_gas": on_gas_n,

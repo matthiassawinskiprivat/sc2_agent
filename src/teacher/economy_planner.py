@@ -19,12 +19,33 @@ from src.teacher.world_state import WorldState
 _K_MINERALS = 0.7
 _K_GAS = 0.63
 
+# G19 / E6: after a worker wipe (L53 militia leftovers), never leave the
+# mineral line empty — gas=0 until drones recover, and keep a mineral reserve
+# once above the critical floor.
+CRITICAL_DRONE_MINERAL_RECOVERY = 10
+MIN_MINERAL_WORKERS_RESERVE = 6
+
+
+def clamp_gas_for_mineral_recovery(drones: int, gas: int) -> int:
+    """
+    G19: critical drone counts mine minerals only; above that reserve seats.
+
+    Magannatha ZvZ Rush: militia left ~4 drones, warren saturate put 3 on gas
+    → minerals stuck ~25 forever.
+    """
+    d = max(0, int(drones))
+    g = max(0, int(gas))
+    if d < int(CRITICAL_DRONE_MINERAL_RECOVERY):
+        return 0
+    return min(g, max(0, d - int(MIN_MINERAL_WORKERS_RESERVE)))
+
 
 class MacroPreference(str, Enum):
     PRIMARY = "primary"
     LOOKAHEAD_BUILD = "lookahead_build"
     DRONE = "drone"
     ARMY = "army"
+    EXPAND_BANK = "expand_bank"
     NONE = "none"
 
 
@@ -111,9 +132,14 @@ def milestone_status(world: WorldState, ms: Milestone) -> MilestoneStatus:
             return MilestoneStatus.AFFORDABLE
         return MilestoneStatus.WAITING
     if kind == "RESEARCH":
+        # Finished → DONE. Still researching → PENDING (keep this milestone
+        # primary so the next upgrade does not steal the macro slot / bank
+        # while the warren is busy). Only AFFORDABLE when the building is free.
         up = str(ms.upgrade or "").upper()
-        if world.has_upgrade(up) or world.upgrade_started(up):
+        if world.has_upgrade(up):
             return MilestoneStatus.DONE
+        if world.upgrade_started(up):
+            return MilestoneStatus.PENDING
         if world.minerals >= int(ms.cost_minerals) and world.vespene >= int(
             ms.cost_vespene
         ):
@@ -147,6 +173,10 @@ def milestone_status(world: WorldState, ms: Milestone) -> MilestoneStatus:
         ready_ext = int(world.ready("EXTRACTOR") or 0)
         drones = int(world.ready("DRONE") or 0)
         if drones >= drone_cap(bases, ready_ext):
+            return MilestoneStatus.DONE
+        # Do not hold Glial / Roach spends hostage to perfect 16/base while
+        # both banks float — unlock RESEARCH/ARMY; drones catch up on slack.
+        if mineral_saturate_soft_done(world):
             return MilestoneStatus.DONE
         return MilestoneStatus.WAITING
     if kind == "COMPOSE":
@@ -230,19 +260,44 @@ def plan_economy(
     # Mineral saturate after natural; before natural pause at 12 drones.
     # Use game-started bases (not speculative expand latch) for the pre-expand cap.
     from src.teacher.bo_phase import (
+        BaneTransitionPhase,
         RoachTransitionPhase,
+        bane_transition_phase,
+        enforce_bane_transition,
         enforce_roach_transition,
         game_townhalls_started,
         roach_transition_phase,
     )
 
-    from src.teacher.milestones import uses_expand_saturate_warren
+    from src.teacher.milestones import (
+        EXPAND_SATURATE_DRONES,
+        uses_bane_transition_bo,
+        uses_expand_saturate_warren,
+    )
 
     game_bases = max(1, int(game_townhalls_started(world)))
     # Count morphing drones so two larva at 11 do not overshoot the pause cap.
     drones_for_cap = drones + int(world.pending("DRONE") or 0)
     cap = drone_cap(bases, min(ready_ext, max_ext))
     expand_saturate = uses_expand_saturate_warren(pipeline.name)
+    bane_bo = uses_bane_transition_bo(pipeline.name)
+    if bane_bo:
+        # Rush eco: ~20 through Lair/Hooks (2-base minerals + 1 gas trio is
+        # the soft ceiling); +3 when second gas opens after Hooks. ARMY: stop
+        # at 2-base mineral seats + gas — macro Hatch is larva-only.
+        bphase = bane_transition_phase(world)
+        if bphase in (
+            BaneTransitionPhase.PRE_NEST,
+            BaneTransitionPhase.EXPAND,
+            BaneTransitionPhase.LAIR,
+            BaneTransitionPhase.HOOKS,
+        ):
+            cap = int(EXPAND_SATURATE_DRONES)
+            if int(world.ready("EXTRACTOR") or 0) >= 2:
+                cap = int(EXPAND_SATURATE_DRONES) + 3
+        else:
+            # ARMY: full mineral seats + gas; no eco beyond 2-base sat.
+            cap = drone_cap(min(game_bases, 2), min(ready_ext, max_ext))
     if expand_saturate:
         # Cap from *game* bases — not primary kind. An issued expand latch can
         # mark EXPAND DONE while still 1 Hatch → SATURATE would otherwise open
@@ -383,6 +438,27 @@ def plan_economy(
             gas = max(int(gas), int(saturate_gas_workers(world)))
             want_extractor = want_extractor and total_ext < int(max_ext)
 
+    if bane_bo:
+        gas, _ = enforce_bane_transition(world, gas_workers=int(gas), macro=None)
+        bphase = bane_transition_phase(world)
+        total_ext = int(world.total("EXTRACTOR") or 0)
+        if bphase in (
+            BaneTransitionPhase.PRE_NEST,
+            BaneTransitionPhase.EXPAND,
+            BaneTransitionPhase.LAIR,
+            BaneTransitionPhase.HOOKS,
+        ):
+            # Single geyser until Hooks finishes — then dual gas (+3 drones).
+            want_extractor = want_extractor and total_ext < 1
+        else:
+            want_extractor = want_extractor and total_ext < int(max_ext)
+
+    # G19 last: critical wipe / low drones → minerals first (beats G14 fill).
+    gas = clamp_gas_for_mineral_recovery(drones, int(gas))
+    if int(gas) <= 0 and drones < int(CRITICAL_DRONE_MINERAL_RECOVERY):
+        # Do not open another geyser while the mineral line is empty.
+        want_extractor = False
+
     return EconomyIntent(
         gas_workers=int(gas),
         want_extractor=bool(want_extractor),
@@ -394,8 +470,113 @@ def plan_economy(
     )
 
 
+# Hatchery cost — long-distance mining only below this; expand when ≥.
+_HATCHERY_MINERALS = 300
+
 # General mineral-bank gas: stranded minerals → open another geyser.
 _DUAL_GAS_MINERALS = 500
+
+# Soft ceiling on extractors (2 per base once banked + Lair / army-tech).
+_MAX_EXTRACTORS_CEILING = 8
+
+# Stranded mineral bank → take the next Hatch (army already healthy).
+_BANK_EXPAND_MINERALS = 500
+# Leave this much mineral headroom for a waiting Lair / upgrade while still
+# dumping excess into army (E5). Ling cost is 50.
+_ARMY_SPEND_BUFFER = 50
+
+
+def tech_mineral_reserve(world: WorldState, primary: Optional[Milestone]) -> int:
+    """
+    Minerals to leave in the bank while a HAVE / RESEARCH primary is waiting.
+
+    When the BO is gated on gas (Lair / Hooks / Glial), keep the mineral cost
+    reserved so the tech starts the moment gas arrives — but spend everything
+    above that on army (E5).
+    """
+    if primary is None:
+        return 0
+    kind = (primary.kind or "").upper()
+    if kind not in ("HAVE", "RESEARCH"):
+        return 0
+    st = milestone_status(world, primary)
+    if st not in (MilestoneStatus.WAITING, MilestoneStatus.AFFORDABLE):
+        return 0
+    return max(0, int(primary.cost_minerals or 0))
+
+
+def minerals_for_army_spend(
+    world: WorldState, primary: Optional[Milestone]
+) -> int:
+    """Spendable minerals after reserving the waiting tech's mineral cost."""
+    reserve = tech_mineral_reserve(world, primary)
+    return max(0, int(world.minerals or 0) - int(reserve))
+
+
+def can_spend_larva_on_army(world: WorldState) -> bool:
+    """
+    True when larva can buy at least one army body this frame (E5 / E7).
+
+    Supply-blocked (0–1 left) or empty larva → False so EXPAND_BANK / supply
+    macros can win. Used to stop bank-expand from starving Roach trains while
+    10k minerals + idle larva sit unused.
+    """
+    if int(world.larva or 0) <= 0:
+        return False
+    if int(world.supply_left or 0) < 2:
+        return False
+    return True
+
+
+def _should_larva_starved_expand(
+    world: WorldState,
+    *,
+    under_threat: bool,
+    primary: Optional[Milestone],
+) -> bool:
+    """
+    Hatch when minerals float but larva cannot spend them (E5).
+
+    Natural must already be started. Strategy phase locks (bane pre-Hooks 3rd,
+    roach ARMY_TECH) still apply via ``_should_bank_expand`` / executor.
+    """
+    if under_threat and getattr(world, "needs_base_replace", False) is not True:
+        return False
+    if int(world.larva or 0) > 0:
+        return False
+    if int(world.minerals or 0) < int(_BANK_EXPAND_MINERALS):
+        return False
+    if int(getattr(world, "free_expansion_slots", 0) or 0) <= 0:
+        return False
+    pk = (primary.kind or "").upper() if primary is not None else ""
+    if pk == "EXPAND":
+        return False
+    from src.teacher.bo_phase import game_townhalls_started
+
+    if int(game_townhalls_started(world)) < 2:
+        return False
+    return True
+
+# Soft-complete post-Lair mineral saturate when both banks float (resource
+# efficiency). Holding Glial/army until 16/base left 2k+m / 1k+g in matrix.
+_MINERAL_SATURATE_SOFT_MINERALS = 800
+_MINERAL_SATURATE_SOFT_GAS = 200
+
+
+def mineral_saturate_soft_done(world: WorldState) -> bool:
+    """
+    True when post-Lair mineral saturate should yield to tech/army spend.
+
+    ``MINERAL_SATURATE`` used to stay primary until 16 drones/base, forcing
+    ``MacroPreference.DRONE`` only — gas sat unused and minerals piled to
+    2k–6k while Glial never started. Soft-done once Lair is in and both
+    banks are stranded; drone fill continues via later DRONE interleave.
+    """
+    if int(world.total("LAIR") or 0) < 1:
+        return False
+    return int(world.minerals or 0) >= int(
+        _MINERAL_SATURATE_SOFT_MINERALS
+    ) and int(world.vespene or 0) >= int(_MINERAL_SATURATE_SOFT_GAS)
 
 
 def bank_skew_allows_dual_gas(world: WorldState) -> bool:
@@ -416,11 +597,32 @@ def bank_skew_allows_dual_gas(world: WorldState) -> bool:
 
 
 def _phase_max_extractors(world: WorldState, pipeline: StrategyPipeline) -> int:
-    """Mineral-bank dual gas; expand/saturate stay on one geyser; contain 3rd after Lair."""
-    from src.teacher.bo_phase import RoachTransitionPhase, roach_transition_phase
+    """
+    Mineral-bank dual gas; expand/saturate stay on one geyser.
+
+    After Lair / army-tech with a mineral bank, scale toward **2 extractors
+    per started base** (ceiling ``_MAX_EXTRACTORS_CEILING``) so multi-base
+    games keep gas filled instead of stalling on the pipeline's early cap.
+    """
+    from src.teacher.bo_phase import (
+        RoachTransitionPhase,
+        game_townhalls_started,
+        roach_transition_phase,
+    )
     from src.teacher.milestones import uses_expand_saturate_warren
 
     max_ext = int(pipeline.max_extractors)
+    from src.teacher.milestones import uses_bane_transition_bo
+
+    if uses_bane_transition_bo(pipeline.name):
+        from src.teacher.bo_phase import BaneTransitionPhase, bane_transition_phase
+
+        bphase = bane_transition_phase(world)
+        if bphase != BaneTransitionPhase.ARMY:
+            return 1
+        # After Hooks: second gas; stay at 2 (rush — no 3rd geyser eco).
+        return min(2, max_ext)
+
     if not uses_expand_saturate_warren(pipeline.name):
         # Legacy / other pipelines keep their YAML extractor cap.
         return max_ext
@@ -434,11 +636,121 @@ def _phase_max_extractors(world: WorldState, pipeline: StrategyPipeline) -> int:
         return min(1, max_ext)
 
     if bank_skew_allows_dual_gas(world):
-        # Mineral bank opens the second geyser. Contain's 3rd waits for Lair.
-        if max_ext > 2 and int(world.total("LAIR") or 0) >= 1:
-            return max_ext
+        # Mineral bank opens the second geyser. After Lair / army-tech, scale
+        # with bases so a 3rd+ Hatch is not stuck on 2 extractors (G14).
+        if phase == RoachTransitionPhase.ARMY_TECH or int(
+            world.total("LAIR") or 0
+        ) >= 1:
+            bases = max(1, int(game_townhalls_started(world)))
+            scaled = max(int(max_ext), 2 * bases)
+            return min(int(_MAX_EXTRACTORS_CEILING), scaled)
         return min(2, max_ext)
     return min(1, max_ext)
+
+
+def _should_bank_expand(
+    world: WorldState,
+    *,
+    army: int,
+    army_floor: int,
+    drones: int,
+    drone_cap: int,
+    under_threat: bool,
+    primary: Optional[Milestone],
+) -> bool:
+    """
+    Spend a stranded mineral bank on the next Hatch when army + eco are healthy.
+
+    See ``ECONOMY.md`` layer map: Zerg **E1–E5** + all-race gas-hunger vs Hatch.
+    E3/E4 (long-distance mining required / fading local field): Hatch once
+    minerals cover a Hatch (≥ 300) — may proceed on a single extractor.
+    E1 (ordinary bank expand): prefer dual gas first when still on one
+    extractor (Roach-transition gas hunger), then Hatch at bank ≥ 500.
+    E5 (larva starved): Hatch when minerals float and larva cannot spend.
+
+    **E4 income crisis** (``needs_base_replace``): skip drone-cap /
+    ``MINERAL_SATURATE`` / ARMY_TECH holds — a mined-out patch must not leave
+    the bot on 2-base forever (Ultralove contain loss).
+    """
+    urgent_replace = getattr(world, "needs_base_replace", False) is True
+    urgent_ld = getattr(world, "needs_long_distance", False) is True
+    urgent = urgent_replace or urgent_ld
+    if under_threat and not urgent:
+        return False
+    min_bank = int(_HATCHERY_MINERALS) if urgent else int(_BANK_EXPAND_MINERALS)
+    if int(world.minerals or 0) < min_bank:
+        return False
+    pk = (primary.kind or "").upper() if primary is not None else ""
+    # Already placing / banking for the natural — do not double-queue.
+    if pk == "EXPAND":
+        return False
+    from src.teacher.bo_phase import (
+        RoachTransitionPhase,
+        game_townhalls_started,
+        roach_transition_phase,
+    )
+
+    # Natural must be started before a replacement / bank 3rd.
+    if int(game_townhalls_started(world)) < 2:
+        return False
+
+    from src.teacher.milestones import uses_bane_transition_bo
+
+    bane_rush = uses_bane_transition_bo(
+        str(getattr(world, "strategy_name", "") or "")
+    )
+    if not bane_rush and int(world.total("BANELINGNEST") or 0) >= 1:
+        from src.teacher.bo_phase import BaneTransitionPhase, bane_transition_phase
+
+        try:
+            bane_rush = bane_transition_phase(world) == BaneTransitionPhase.ARMY
+        except Exception:
+            bane_rush = False
+    # Bane: macro Hatch only after Centrifugal Hooks (ARMY phase).
+    if int(world.total("BANELINGNEST") or 0) >= 1 and not world.has_upgrade(
+        "CENTRIFICALHOOKS"
+    ):
+        return False
+
+    if urgent_replace:
+        # E4: Hatch affordable is enough. Drones-under-cap / mineral-sat /
+        # ARMY_TECH must not strand income on a dying line.
+        return True
+
+    if urgent_ld:
+        # E3: LD required → expand at Hatch cost; skip drone-cap / sat primary.
+        # Keep ARMY_TECH so oversat alone cannot open a 3rd mid Roach-ball.
+        if int(world.total("ROACHWARREN") or 0) >= 1:
+            if roach_transition_phase(world) != RoachTransitionPhase.ARMY_TECH:
+                return False
+        return True
+
+    # E5: no larva to spend a floating bank → next Hatch (more inject seats).
+    if _should_larva_starved_expand(
+        world, under_threat=under_threat, primary=primary
+    ):
+        if int(world.total("ROACHWARREN") or 0) >= 1:
+            if roach_transition_phase(world) != RoachTransitionPhase.ARMY_TECH:
+                return False
+        return True
+
+    if int(army) < max(1, int(army_floor)):
+        return False
+    if int(drones) < int(drone_cap):
+        return False
+    # E5/E7: never steal the macro slot from army while larva can spend.
+    # Ordinary bank expand waits until larva is empty or supply is blocked.
+    if can_spend_larva_on_army(world):
+        return False
+    # Ordinary bank expand: open dual gas before another Hatch when gas-hungry.
+    if not bane_rush and int(world.ready("EXTRACTOR") or 0) < 2:
+        return False
+    if pk in ("SATURATE", "MINERAL_SATURATE"):
+        return False
+    if int(world.total("ROACHWARREN") or 0) >= 1:
+        if roach_transition_phase(world) != RoachTransitionPhase.ARMY_TECH:
+            return False
+    return True
 
 
 def _pick_macro(
@@ -455,8 +767,29 @@ def _pick_macro(
     alternate_tick: int,
 ) -> MacroPreference:
     # Defense scramble: enemy attack commit / home raid → army only.
+    # E4 depleted-field expand still wins — sitting on a dead line while
+    # defending loses the game slower than taking the next Hatch.
+    # E6 exception: critically few drones after a militia wipe → remine eco
+    # first (army scramble with 4 drones and no minerals never recovers).
+    critical_eco = int(drones) < int(CRITICAL_DRONE_MINERAL_RECOVERY)
+    crushed = bool(getattr(world, "army_crushed", False))
     if under_threat and army_tech_ready:
-        return MacroPreference.ARMY
+        if getattr(world, "needs_base_replace", False) is not True:
+            if critical_eco and drones < drone_cap:
+                return MacroPreference.DRONE
+            return MacroPreference.ARMY
+
+    # E4 income crisis before saturate-only DRONE lock (mined-out patch).
+    if _should_bank_expand(
+        world,
+        army=army,
+        army_floor=army_floor,
+        drones=drones,
+        drone_cap=drone_cap,
+        under_threat=under_threat,
+        primary=primary,
+    ):
+        return MacroPreference.EXPAND_BANK
 
     # Saturate milestones: only drones until cap (no army / upgrade steal).
     if primary is not None and (primary.kind or "").upper() in (
@@ -477,6 +810,20 @@ def _pick_macro(
         # At pause cap (e.g. 12) and waiting for minerals — do not spend larva.
         return MacroPreference.NONE
 
+    # E6: post-raid / crush rebuild — refill drones to the phase cap, then
+    # army before affordable RESEARCH (stay defensive until eco + ball recover).
+    if crushed or critical_eco:
+        if drones < drone_cap:
+            return MacroPreference.DRONE
+        if army_tech_ready and (
+            army < army_floor
+            or (
+                primary is not None
+                and (primary.kind or "").upper() == "RESEARCH"
+            )
+        ):
+            return MacroPreference.ARMY
+
     # Tech primary interrupts when affordable this frame (not COMPOSE).
     if primary is not None:
         st = milestone_status(world, primary)
@@ -485,12 +832,32 @@ def _pick_macro(
             "RESEARCH",
         ):
             return MacroPreference.PRIMARY
+        # Upgrade researching: do not advance to the next upgrade or bank as
+        # PRIMARY — spend larva on Roaches until the current research finishes.
+        if st == MilestoneStatus.PENDING and (primary.kind or "").upper() == "RESEARCH":
+            if army_tech_ready:
+                return MacroPreference.ARMY
+            return MacroPreference.NONE
 
-    # Slack: primary pending/waiting — build affordable lookahead tech/expand.
-    # Never lookahead-build warren / upgrades while still saturating.
+    # E5: waiting on gas for Lair / upgrades — still dump excess minerals into
+    # army (leave the tech's mineral cost reserved). Do not idle on drones
+    # while a multi-k bank floats.
+    if (
+        army_tech_ready
+        and int(world.larva or 0) > 0
+        and minerals_for_army_spend(world, primary) >= int(_ARMY_SPEND_BUFFER)
+        and primary is not None
+        and milestone_status(world, primary) == MilestoneStatus.WAITING
+        and (primary.kind or "").upper() in ("HAVE", "RESEARCH")
+    ):
+        return MacroPreference.ARMY
+
+    # Slack: primary waiting — build affordable lookahead tech/expand.
+    # Never lookahead-build while a research is still PENDING (warren busy),
+    # or while still saturating.
     if primary is not None:
         st = milestone_status(world, primary)
-        if st in (MilestoneStatus.PENDING, MilestoneStatus.WAITING):
+        if st == MilestoneStatus.WAITING:
             pk = (primary.kind or "").upper()
             if pk not in ("SATURATE", "MINERAL_SATURATE") and lookahead is not None:
                 lst = milestone_status(world, lookahead)
@@ -507,8 +874,38 @@ def _pick_macro(
             return MacroPreference.DRONE
         return MacroPreference.ARMY
 
+    # Floating mineral bank with larva: prefer army over more drones (E5).
+    # Drones still fill when the bank is modest (under reserve + small buffer).
+    if (
+        drones < drone_cap
+        and army_tech_ready
+        and minerals_for_army_spend(world, primary) >= 400
+        and int(world.larva or 0) > 0
+    ):
+        return MacroPreference.ARMY
+
     if drones < drone_cap:
         return MacroPreference.DRONE
+
+    # E5/E7: floating bank with spendable larva → army before another Hatch.
+    if (
+        army_tech_ready
+        and can_spend_larva_on_army(world)
+        and minerals_for_army_spend(world, primary) >= int(_ARMY_SPEND_BUFFER)
+    ):
+        return MacroPreference.ARMY
+
+    # Stranded bank + saturated eco + healthy army → next Hatch (not more army).
+    if _should_bank_expand(
+        world,
+        army=army,
+        army_floor=army_floor,
+        drones=drones,
+        drone_cap=drone_cap,
+        under_threat=under_threat,
+        primary=primary,
+    ):
+        return MacroPreference.EXPAND_BANK
 
     if army_tech_ready:
         return MacroPreference.ARMY

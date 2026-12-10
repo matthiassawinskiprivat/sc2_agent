@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
 from unittest.mock import Mock
 
 from sc2.position import Point2
@@ -11,6 +11,12 @@ if TYPE_CHECKING:
 _WORKER_FLEE_RADIUS = 10.0
 # Prefer a hatch at least this far from the nearest threat when fleeing.
 _WORKER_SAFE_HATCH_MARGIN = 12.0
+# Local saturation (E2): 2 drones per mineral field; surplus → long-distance.
+WORKERS_PER_MINERAL_FIELD = 2
+# E4: any local field below this remaining → Hatch is due for replacement.
+_LOW_MINERAL_FIELD = 100.0
+# Local mineral radius around a townhall (same as _local_minerals default).
+_LOCAL_MINERAL_RADIUS = 15.0
 
 
 class MiningController(ABC):
@@ -29,9 +35,17 @@ class NoOpMiningController(MiningController):
 
 
 def _mineral_targets(bot: "BotAI") -> List:
-    if bot.mineral_field:
-        return list(bot.mineral_field)
-    return [u for u in bot.all_units if getattr(u, "is_mineral_field", False)]
+    fields = getattr(bot, "mineral_field", None)
+    if fields:
+        try:
+            return list(fields)
+        except TypeError:
+            pass
+    all_units = getattr(bot, "all_units", None) or []
+    try:
+        return [u for u in all_units if getattr(u, "is_mineral_field", False) is True]
+    except TypeError:
+        return []
 
 
 def _gas_targets(bot: "BotAI") -> List:
@@ -90,22 +104,51 @@ def _all_order_target_tags(worker) -> Set[int]:
 def _hatch_anchor(bot: "BotAI") -> Optional["Point2"]:
     """Prefer manager MINE region hatch, then spawn hatch, then first townhall."""
     mine_anchor = getattr(bot, "_mine_anchor_pos", None)
-    if mine_anchor is not None:
+    # MagicMock bots auto-create ``_mine_anchor_pos`` — ignore non-Point2.
+    if isinstance(mine_anchor, Point2):
         return mine_anchor
     townhalls = _iter_townhalls(bot)
     if townhalls:
         pos = getattr(townhalls[0], "position", None)
-        if pos is not None:
+        if isinstance(pos, Point2):
             return pos
-    return getattr(bot, "_spawn_hatchery_pos", None)
+    spawn = getattr(bot, "_spawn_hatchery_pos", None)
+    return spawn if isinstance(spawn, Point2) else None
+
+
+def _townhall_is_ready(th: Any) -> bool:
+    """
+    True for a finished Hatch / CC / Nexus that can accept mineral returns.
+
+    Incomplete expansions must not count as local mining bases — assigning
+    drones there while the main still has open 2/field seats parks them until
+    the morph finishes (resource-efficiency / E2).
+    """
+    if th is None:
+        return False
+    ready = getattr(th, "is_ready", None)
+    # ``is True`` / ``is False`` — MagicMock auto-attrs are neither.
+    if ready is False:
+        return False
+    if ready is True:
+        return True
+    bp = getattr(th, "build_progress", None)
+    if isinstance(bp, (int, float)) and not isinstance(bp, bool):
+        try:
+            return float(bp) >= 1.0 - 1e-6
+        except (TypeError, ValueError):
+            return True
+    # Missing / Mock attrs → treat ready (unit-test fixtures).
+    return True
 
 
 def _iter_townhalls(bot: "BotAI") -> List[Any]:
     """
     Ready townhalls as a finite list.
 
-    Avoids ``list(MagicMock())`` (infinite) in unit tests while supporting
-    python-sc2 ``Units`` and plain lists.
+    Incomplete (still-building) hatches are excluded so their mineral line is
+    not treated as local seats. Avoids ``list(MagicMock())`` (infinite) in
+    unit tests while supporting python-sc2 ``Units`` and plain lists.
     """
     ths = getattr(bot, "townhalls", None)
     if ths is None:
@@ -113,15 +156,17 @@ def _iter_townhalls(bot: "BotAI") -> List[Any]:
     if getattr(ths, "exists", True) is False:
         return []
     if isinstance(ths, (list, tuple)):
-        return [t for t in ths if t is not None]
-    if isinstance(ths, Mock):
+        raw = [t for t in ths if t is not None]
+    elif isinstance(ths, Mock):
         first = getattr(ths, "first", None)
-        return [first] if first is not None else []
-    try:
-        return list(ths)
-    except TypeError:
-        first = getattr(ths, "first", None)
-        return [first] if first is not None else []
+        raw = [first] if first is not None else []
+    else:
+        try:
+            raw = list(ths)
+        except TypeError:
+            first = getattr(ths, "first", None)
+            raw = [first] if first is not None else []
+    return [t for t in raw if _townhall_is_ready(t)]
 
 
 def _mineral_has_contents(mineral: Any) -> bool:
@@ -135,45 +180,245 @@ def _mineral_has_contents(mineral: Any) -> bool:
         return True
 
 
-def _local_minerals(bot: "BotAI", radius: float = 15.0) -> List:
+def _allow_long_distance_mining(bot: "BotAI") -> bool:
     """
-    Mineral patches near any ready townhall (remaining contents only).
+    Distant (non-base) mineral lines are opt-in.
 
-    Multi-base: union of each hatch's local line. Single-base / no townhalls:
-    fall back to the mine-anchor hatch, then all fields.
+    Teacher sets ``bot._allow_long_distance_mining`` when minerals cannot
+    afford a Hatchery **or** when oversat / low local fields require surplus
+    long-distance (E2–E4). Expand remains the fix — LD is the bridge.
     """
+    return getattr(bot, "_allow_long_distance_mining", False) is True
+
+
+def _mineral_contents(mineral: Any) -> Optional[float]:
+    raw = getattr(mineral, "mineral_contents", None)
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _mineral_tag(mineral: Any) -> int:
+    tag = getattr(mineral, "tag", None)
+    try:
+        return int(tag) if tag is not None else id(mineral)
+    except (TypeError, ValueError):
+        return id(mineral)
+
+
+def _distance_le(unit: Any, anchor: Any, radius: float) -> bool:
+    """True when ``unit.distance_to(anchor)`` is a real number ≤ ``radius``."""
+    if anchor is None or isinstance(anchor, Mock):
+        return False
+    try:
+        d = unit.distance_to(anchor)
+    except (TypeError, ValueError):
+        return False
+    if isinstance(d, Mock) or not isinstance(d, (int, float)):
+        return False
+    try:
+        return float(d) <= float(radius)
+    except (TypeError, ValueError):
+        return False
+
+
+def _collect_local_minerals(
+    bot: "BotAI", radius: float = _LOCAL_MINERAL_RADIUS
+) -> List:
+    """Mineral patches near any ready townhall (remaining contents only)."""
     minerals = [m for m in _mineral_targets(bot) if _mineral_has_contents(m)]
     if not minerals:
         return []
     townhalls = _iter_townhalls(bot)
     if not townhalls:
         anchor = _hatch_anchor(bot)
-        if anchor is None:
-            return minerals
-        local = [m for m in minerals if m.distance_to(anchor) <= radius]
-        return local if local else minerals
+        if anchor is None or isinstance(anchor, Mock):
+            return []
+        return [m for m in minerals if _distance_le(m, anchor, radius)]
 
     local: List = []
     seen: Set[int] = set()
     for th in townhalls:
         pos = getattr(th, "position", None)
-        if pos is None:
+        if pos is None or isinstance(pos, Mock):
             continue
         for m in minerals:
-            tag = getattr(m, "tag", None)
-            try:
-                mtag = int(tag) if tag is not None else id(m)
-            except (TypeError, ValueError):
-                mtag = id(m)
+            mtag = _mineral_tag(m)
             if mtag in seen:
                 continue
+            if _distance_le(m, pos, radius):
+                seen.add(mtag)
+                local.append(m)
+    return local
+
+
+def _distant_minerals(
+    bot: "BotAI",
+    local: Sequence[Any],
+    radius: float = _LOCAL_MINERAL_RADIUS,
+) -> List:
+    """Map minerals outside every townhall's local radius (remaining only)."""
+    local_ids = {_mineral_tag(m) for m in local}
+    minerals = [m for m in _mineral_targets(bot) if _mineral_has_contents(m)]
+    return [m for m in minerals if _mineral_tag(m) not in local_ids]
+
+
+def _min_distance_to_bases(mineral: Any, townhalls: Sequence[Any]) -> float:
+    """
+    Shortest distance from a mineral patch to any townhall.
+
+    Long-distance mining should prefer the closest expo line (any base), not
+    whichever patch happens to be nearest the surplus drone.
+    """
+    best = float("inf")
+    for th in townhalls:
+        pos = getattr(th, "position", None)
+        if pos is None or isinstance(pos, Mock):
+            continue
+        try:
+            d = mineral.distance_to(pos)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(d, Mock) or not isinstance(d, (int, float)):
+            continue
+        try:
+            best = min(best, float(d))
+        except (TypeError, ValueError):
+            continue
+    return best
+
+
+def sort_distant_minerals_by_base_proximity(
+    distant: Sequence[Any], townhalls: Sequence[Any]
+) -> List:
+    """Stable order: closest-to-any-base first, then tag for determinism."""
+    keyed: List[Tuple[float, int, Any]] = []
+    for m in distant:
+        keyed.append(
+            (
+                _min_distance_to_bases(m, townhalls),
+                _mineral_tag(m),
+                m,
+            )
+        )
+    keyed.sort(key=lambda row: (row[0], row[1]))
+    return [row[2] for row in keyed]
+
+
+def mining_line_status(
+    bot: "BotAI",
+    *,
+    mineral_workers: Optional[int] = None,
+    radius: float = _LOCAL_MINERAL_RADIUS,
+) -> Tuple[bool, bool]:
+    """
+    ``(needs_long_distance, needs_base_replace)`` for E2–E4.
+
+    - **needs_base_replace** (E4): any local field has ``< ~100`` remaining,
+      or the local line is empty while a Hatch still stands.
+    - **needs_long_distance** (E2): oversaturated vs 2/field, or replace, or
+      local seats cannot hold all mineral drones.
+    """
+    local = _collect_local_minerals(bot, radius=radius)
+    townhalls = _iter_townhalls(bot)
+    needs_replace = False
+    if townhalls and not local:
+        needs_replace = True
+    for m in local:
+        contents = _mineral_contents(m)
+        if contents is not None and contents < float(_LOW_MINERAL_FIELD):
+            needs_replace = True
+            break
+        # Empty patches filtered by _mineral_has_contents — also check raw.
+        raw = getattr(m, "mineral_contents", None)
+        if raw is not None:
             try:
-                if float(m.distance_to(pos)) <= radius:
-                    seen.add(mtag)
-                    local.append(m)
+                if float(raw) <= 0.0:
+                    needs_replace = True
+                    break
             except (TypeError, ValueError):
-                continue
-    return local if local else minerals
+                pass
+
+    seats = len(local) * int(WORKERS_PER_MINERAL_FIELD)
+    if mineral_workers is None:
+        # Same seat pressure as assign: skip builders, subtract gas quota.
+        mineral_workers = _mineral_worker_count_for_seats(bot)
+    needs_ld = bool(needs_replace)
+    if seats <= 0 and int(mineral_workers) > 0:
+        needs_ld = True
+    elif int(mineral_workers) > seats:
+        needs_ld = True
+    return needs_ld, needs_replace
+
+
+def _local_minerals(bot: "BotAI", radius: float = _LOCAL_MINERAL_RADIUS) -> List:
+    """
+    Mineral patches near any ready townhall (remaining contents only).
+
+    Multi-base: union of each hatch's local line. When every local line is
+    mined out, fall back to map-wide patches **only** if long-distance mining
+    is allowed; otherwise return empty so drones idle / wait for the next
+    Hatchery instead of walking across the map as the steady-state plan.
+    """
+    local = _collect_local_minerals(bot, radius=radius)
+    if local:
+        return local
+    minerals = [m for m in _mineral_targets(bot) if _mineral_has_contents(m)]
+    if not minerals:
+        return []
+    return minerals if _allow_long_distance_mining(bot) else []
+
+
+def _mineral_worker_count_for_seats(bot: "BotAI") -> int:
+    """
+    Workers that need mineral seats (non-building workers minus gas quota).
+
+    Building drones must not inflate seat pressure — that used to flip
+    ``need_distant`` on while the main still had open 2/field seats, then
+    sticky LD left the line underfilled after the morph drained local miners.
+    """
+    workers = getattr(bot, "workers", None) or []
+    try:
+        pool = list(workers)
+    except TypeError:
+        pool = []
+    n = 0
+    for w in pool:
+        if _worker_is_building(w):
+            continue
+        n += 1
+    return max(0, int(n) - int(_gas_worker_quota(bot)))
+
+
+def mining_assignment_minerals(
+    bot: "BotAI", radius: float = _LOCAL_MINERAL_RADIUS
+) -> Tuple[List, List]:
+    """
+    ``(local, distant)`` mineral pools for E2 worker assignment.
+
+    Local = patches near any Hatch. Distant patches are included **only** when
+    long-distance mining is allowed **and** local seats are full (or the local
+    line is empty). Early-game ``minerals < 300`` must not park gas pull-off
+    drones on a future third-base line while the main still has 2/field seats.
+    """
+    local = _collect_local_minerals(bot, radius=radius)
+    if not _allow_long_distance_mining(bot):
+        return local, []
+    seats = len(local) * int(WORKERS_PER_MINERAL_FIELD)
+    need_distant = (not local) or (
+        _mineral_worker_count_for_seats(bot) > seats
+    )
+    if not need_distant:
+        return local, []
+    distant = _distant_minerals(bot, local, radius=radius)
+    if not local and not distant:
+        distant = [
+            m for m in _mineral_targets(bot) if _mineral_has_contents(m)
+        ]
+    return local, distant
 
 
 def _worker_is_building(worker) -> bool:
@@ -369,7 +614,16 @@ class ScriptedMiningController(MiningController):
         if not workers:
             return
 
-        mineral_targets = _local_minerals(bot)
+        # Same E2 gate as SpeedMining: distant only when seats are full.
+        local_minerals, distant = mining_assignment_minerals(bot)
+        allow_ld = _allow_long_distance_mining(bot)
+        # Fallback when local is empty: map-wide only under LD gate.
+        if not local_minerals and allow_ld and not distant:
+            mineral_fallback = [
+                m for m in _mineral_targets(bot) if _mineral_has_contents(m)
+            ]
+        else:
+            mineral_fallback = []
         from sc2.ids.unit_typeid import UnitTypeId
 
         extractors = bot.structures(UnitTypeId.EXTRACTOR)
@@ -381,7 +635,7 @@ class ScriptedMiningController(MiningController):
                 gas_targets = list(ready)
             except TypeError:
                 gas_targets = []
-        if not mineral_targets and not gas_targets:
+        if not local_minerals and not distant and not mineral_fallback and not gas_targets:
             return
 
         extractor_tags = {int(e.tag) for e in gas_targets}
@@ -392,6 +646,14 @@ class ScriptedMiningController(MiningController):
             or getattr(w, "is_carrying_vespene", False)
         }
         gas_slots = min(_gas_worker_quota(bot), len(gas_targets) * self.WORKERS_PER_EXTRACTOR)
+
+        # Count mineral workers already assigned to each local patch (E2).
+        local_tags = {_mineral_tag(m): m for m in local_minerals}
+        patch_load: Dict[int, int] = {t: 0 for t in local_tags}
+        for w in bot.workers:
+            for ot in _all_order_target_tags(w):
+                if ot in patch_load:
+                    patch_load[ot] += 1
 
         for worker in workers:
             if worker.is_carrying_minerals or worker.is_carrying_vespene:
@@ -408,8 +670,39 @@ class ScriptedMiningController(MiningController):
                 gas_assigned.add(int(worker.tag))
                 continue
 
-            if mineral_targets:
-                nearest = min(mineral_targets, key=lambda m: worker.distance_to(m))
+            # Prefer under-filled local patches (≤2/field).
+            underfilled = [
+                local_tags[t]
+                for t, n in patch_load.items()
+                if n < int(WORKERS_PER_MINERAL_FIELD)
+            ]
+            if underfilled:
+                nearest = min(underfilled, key=lambda m: worker.distance_to(m))
+                bot.do(worker.gather(nearest))
+                patch_load[_mineral_tag(nearest)] = (
+                    int(patch_load.get(_mineral_tag(nearest), 0)) + 1
+                )
+                continue
+
+            # Surplus → long-distance (E2), else any remaining local / fallback.
+            # Prefer the expo line closest to any Hatch (shortest haul).
+            pool = distant or mineral_fallback or local_minerals
+            if pool:
+                halls = _iter_townhalls(bot)
+                if distant and halls and pool is distant:
+                    nearest = min(
+                        pool,
+                        key=lambda m: (
+                            _min_distance_to_bases(m, halls),
+                            int(patch_load.get(_mineral_tag(m), 0)),
+                            float(worker.distance_to(m)),
+                        ),
+                    )
+                    patch_load[_mineral_tag(nearest)] = (
+                        int(patch_load.get(_mineral_tag(nearest), 0)) + 1
+                    )
+                else:
+                    nearest = min(pool, key=lambda m: worker.distance_to(m))
                 bot.do(worker.gather(nearest))
 
 

@@ -61,6 +61,10 @@ _MEETS_RESERVED = frozenset(
         "upgrade",
         "upgrades",
         "enemy_expanded",
+        "enemy_air",
+        "enemy_dark_templar",
+        "enemy_cloak",
+        "enemy_siege_tanks",
     }
 )
 
@@ -100,9 +104,27 @@ class WorldState:
     enemy_army_counts: Dict[str, int] = field(default_factory=dict)
     # Latched FE / multi-base (from scout) — ling_rush floods lings, no tech switch.
     enemy_expanded: bool = False
+    # Latched enemy air / air tech (from scout) — ling_rush opens Hydra AA.
+    enemy_air: bool = False
+    # Latched Dark Templar / Dark Shrine (from scout) — DT subset of L43.
+    enemy_dark_templar: bool = False
+    # Latched cloaked / burrowed threat (from scout) — Overseers + OL speed (L43).
+    enemy_cloak: bool = False
+    # Peak visible cloaked / burrowed count (Overseer scaling: 1 per 5).
+    enemy_cloaked_count: int = 0
+    # Latched Siege Tank (from scout) — Overlord speed + tank hold/dive (L49–L52).
+    enemy_siege_tanks: bool = False
+    # Home raid or advancing combat — L40 pre-Hooks Baneling morph; defense macro.
+    under_threat: bool = False
+    # Latched after a wiped attack wave — E6 rebuild drones/army before RESEARCH.
+    army_crushed: bool = False
     # Latched once minerals > 500 — keeps dual-gas unlock when the bank dips
     # briefly while spending (2nd extractor must still start).
     mineral_bank_gas_latched: bool = False
+    # E2–E4: surplus / low local mineral line → long-distance bridge + expand.
+    needs_long_distance: bool = False
+    # E4: any local field < ~100 remaining (or empty line) → replace Hatch.
+    needs_base_replace: bool = False
     # Map expansion locations (all races). Enemy bases sitting on those sites
     # count as taken — keep expanding while free slots remain.
     expansion_slots: int = 0
@@ -216,6 +238,22 @@ class WorldState:
         if "enemy_expanded" in requirements:
             if bool(self.enemy_expanded) != bool(requirements["enemy_expanded"]):
                 return False
+        if "enemy_air" in requirements:
+            if bool(self.enemy_air) != bool(requirements["enemy_air"]):
+                return False
+        if "enemy_dark_templar" in requirements:
+            if bool(self.enemy_dark_templar) != bool(
+                requirements["enemy_dark_templar"]
+            ):
+                return False
+        if "enemy_cloak" in requirements:
+            if bool(self.enemy_cloak) != bool(requirements["enemy_cloak"]):
+                return False
+        if "enemy_siege_tanks" in requirements:
+            if bool(self.enemy_siege_tanks) != bool(
+                requirements["enemy_siege_tanks"]
+            ):
+                return False
 
         upgrade_req = requirements.get("upgrade") or requirements.get("upgrades") or {}
         if isinstance(upgrade_req, str):
@@ -265,6 +303,11 @@ def world_state_from_bot(bot: Any) -> WorldState:
             if name == "BANELINGCOCOON":
                 game_pending_counts["BANELING"] = (
                     int(game_pending_counts.get("BANELING", 0)) + 1
+                )
+                continue
+            if name == "OVERLORDCOCOON":
+                game_pending_counts["OVERSEER"] = (
+                    int(game_pending_counts.get("OVERSEER", 0)) + 1
                 )
                 continue
             unit_counts[name] = unit_counts.get(name, 0) + 1
@@ -406,6 +449,15 @@ def world_state_from_bot(bot: Any) -> WorldState:
     except Exception:
         expansion_slots, enemy_expansion_slots = 0, 0
 
+    needs_ld = False
+    needs_replace = False
+    try:
+        from src.runtime.mining_controller import mining_line_status
+
+        needs_ld, needs_replace = mining_line_status(bot)
+    except Exception:
+        needs_ld, needs_replace = False, False
+
     return WorldState(
         minerals=int(getattr(bot, "minerals", 0) or 0),
         vespene=int(getattr(bot, "vespene", 0) or 0),
@@ -426,6 +478,8 @@ def world_state_from_bot(bot: Any) -> WorldState:
         enemy_start=enemy_start,
         enemy_natural=enemy_natural,
         enemy_third=enemy_third,
+        needs_long_distance=bool(needs_ld),
+        needs_base_replace=bool(needs_replace),
         expansion_slots=expansion_slots,
         enemy_expansion_slots=enemy_expansion_slots,
         game_loop=game_loop,

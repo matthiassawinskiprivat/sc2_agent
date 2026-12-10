@@ -70,14 +70,37 @@ class ArmySituation:
     enemy_army_counts: Dict[str, int] = field(default_factory=dict)
     # Own ready Zerglings — ZvZ "roughly same count" hard-defense (L27).
     own_ling_count: int = 0
+    # Own ready Roaches (incl. burrowed) — tip-12 ban once the ball forms (L20).
+    own_roach_count: int = 0
+    # Own ready Hydras — if ≥4 we can answer air at home (else L34 ignore).
+    own_hydra_count: int = 0
+    # Own ready Banelings — bane wave size / retreat (L39/L42).
+    own_baneling_count: int = 0
+    # Ready townhall count (L53 drone militia needs ≥2).
+    own_base_count: int = 0
+    # Fighting bodies for L53 (lings+roaches+banes+hydras; Queens excluded).
+    own_combat_army_count: int = 0
     # Latched / visible Queen with drones nearby (L29 peel under <12 lings).
     enemy_queen_drone_ball: bool = False
+    # bane_transition pre-wave: tip-2 enemy vision, rest home defense (L41).
+    bane_tip_home: bool = False
+    # bane_transition post-Hooks wave mode (attack / rebuild).
+    bane_wave_mode: bool = False
+    # Latched after a wiped attack wave — L54 stay defensive while rebuilding.
+    army_crushed: bool = False
 
 
 # Contain scout at enemy natural: vision tip only.
 CONTAIN_WATCH_DETACHMENT = 2
 # Unprotected expo harass: enough lings to pressure workers / unfinished TH.
+# Roach-era contain only — see L56 (ling packs full-flood, never tip-12).
 HARASS_EXPO_DETACHMENT = 12
+# Below this Roach count, tip-12 is banned: leftover / opening lings full-pack
+# the expo instead (ZvT ling attack must not park rest on the home ramp).
+LING_EXPO_FULL_PACK_ROACH_MAX = 7
+# Once this many Roaches exist, tip-12 expo is banned (L18/L20): either wait
+# for the attack gate (contain tip / HOLD) or full-push — never peel the ball.
+ROACH_BALL_EXPO_HARASS_FLOOR = 20
 # Back-compat alias (contain / tests that mean "scout tip").
 EXPO_WATCH_DETACHMENT = CONTAIN_WATCH_DETACHMENT
 
@@ -165,6 +188,31 @@ def _has_strong_anti_ling_army(situation: ArmySituation) -> bool:
         own_lings=int(situation.own_ling_count or 0),
         drones_near_queen=bool(situation.enemy_queen_drone_ball),
     )
+
+
+# Roach ball large enough that recalling it for Mutas throws the game (L34).
+_GROUND_PUSH_HOME_IGNORE_ROACHES = 12
+# With this many Hydras we can fight air at home — allow DEFEND recall.
+_GROUND_PUSH_HOME_IGNORE_MAX_HYDRA = 3
+
+
+def ground_only_push_ignores_air_home_raid(
+    situation: ArmySituation,
+    *,
+    attack_gate_open: bool,
+) -> bool:
+    """
+    L34: committed Roach push must not walk home for Mutalisk / Brood Lord
+    raids the ground army cannot shoot. Queens/home guards still clear
+    what they can via combat; the ball stays on the base objective.
+    """
+    if not attack_gate_open:
+        return False
+    if int(situation.own_roach_count or 0) < int(_GROUND_PUSH_HOME_IGNORE_ROACHES):
+        return False
+    if int(situation.own_hydra_count or 0) > int(_GROUND_PUSH_HOME_IGNORE_MAX_HYDRA):
+        return False
+    return True
 
 
 # Natural pad still "live" for FE flood if a building/TH sits this close.
@@ -256,7 +304,18 @@ def plan_army(
 
     # 1. Home threat — except latched ling run-by peel (L3): keep tip/rest
     # forward so the pack dives their main instead of recalling into the push.
+    # Bane tip-home (L41): always defend home (emergency Banelings / lings).
+    # L34: Roach ball with attack gate open ignores air home raids (no AA) —
+    # fall through to PUSH so burrow-split / brute-force keeps going.
     if situation.under_threat:
+        if situation.bane_tip_home:
+            home = own
+            return ArmyIntent(
+                mode=ArmyMode.DEFEND,
+                target_pos=home,
+                engage_army=True,
+                reason="home_under_attack",
+            )
         if situation.ling_runby and not situation.enemy_expanded and (
             bool(situation.anti_ling_peel_latched)
             or _has_strong_anti_ling_army(situation)
@@ -264,13 +323,36 @@ def plan_army(
             return _ling_runby_split_intent(
                 situation, natural=natural, enemy=enemy
             )
-        home = own
-        return ArmyIntent(
-            mode=ArmyMode.DEFEND,
-            target_pos=home,
-            engage_army=True,
-            reason="home_under_attack",
-        )
+        if not ground_only_push_ignores_air_home_raid(
+            situation, attack_gate_open=attack_gate_open
+        ):
+            from src.runtime.stub_combat_controller import (
+                drone_militia_should_defend,
+                own_combat_army_body_count,
+            )
+
+            combat_n = int(situation.own_combat_army_count or 0)
+            if combat_n <= 0:
+                combat_n = own_combat_army_body_count(
+                    own_ling_count=situation.own_ling_count,
+                    own_roach_count=situation.own_roach_count,
+                    own_baneling_count=situation.own_baneling_count,
+                    own_hydra_count=situation.own_hydra_count,
+                )
+            home = own
+            reason = "home_under_attack"
+            if drone_militia_should_defend(
+                under_threat=True,
+                own_base_count=int(situation.own_base_count or 0),
+                own_combat_army_count=combat_n,
+            ):
+                reason = "drone_militia_defend"
+            return ArmyIntent(
+                mode=ArmyMode.DEFEND,
+                target_pos=home,
+                engage_army=True,
+                reason=reason,
+            )
 
     # 2. Main cleared → mop-up (L24: known buildings before map search)
     if situation.enemy_main_cleared:
@@ -286,6 +368,10 @@ def plan_army(
                 else "enemy_main_cleared"
             ),
         )
+
+    # 2a. bane_transition pre-wave: tip scout + home defense (not ling flood).
+    if situation.bane_tip_home and not attack_gate_open:
+        return _bane_tip_home_intent(situation, enemy=enemy, own=own)
 
     # 2b. ling scout / run-by:
     #     - Enemy expanded (L5): full-pack flood onto the natural (no tip-2).
@@ -314,11 +400,48 @@ def plan_army(
         situation.remembered_enemy_power,
     )
 
+    # 2c. L54: after a crushed wave vs superior enemy, hold home and rebuild
+    #     (eco + army before upgrades). Do not tip-12 or poke while inferior.
+    if (
+        bool(situation.army_crushed)
+        and not superior
+        and not attack_gate_open
+    ):
+        home = own
+        return ArmyIntent(
+            mode=ArmyMode.DEFEND,
+            target_pos=home,
+            engage_army=True,
+            reason="post_crush_rebuild",
+            detachment_size=None,
+            hold_pos=home,
+            rest_forward=False,
+        )
+
     # 3. Attack gate (incl. latched Roach push) → full-army push. Must beat
     #    unprotected-expo tip-12 and contain tip-2: otherwise a visible natural
     #    forever blocks the Roach wave, or ready-count flicker flips
     #    PUSH ↔ tip-12 (L20 sticky latch on scout.roach_push_latched).
     if attack_gate_open:
+        # L42: bane waves — if Ling+Baneling bodies < 10 and not superior,
+        # rebuild at the pad in front of our natural (never count Lings only).
+        if situation.bane_wave_mode:
+            from src.teacher.milestones import BANE_RETREAT_ARMY
+
+            bodies = int(situation.own_ling_count or 0) + int(
+                situation.own_baneling_count or 0
+            )
+            if bodies < int(BANE_RETREAT_ARMY) and not superior:
+                rally = _bane_rebuild_rally(own, enemy)
+                return ArmyIntent(
+                    mode=ArmyMode.DEFEND,
+                    target_pos=rally,
+                    engage_army=False,
+                    reason="bane_wave_rebuild",
+                    detachment_size=None,
+                    hold_pos=rally,
+                    rest_forward=False,
+                )
         if superior:
             return ArmyIntent(
                 mode=ArmyMode.PUSH_MAIN,
@@ -333,19 +456,37 @@ def plan_army(
             reason="timing_push_main",
         )
 
-    # 4. Unprotected expo harass — pre-attack-gate only (≥12; rest on ramp).
-    # (hold_pos None → combat resolves own_main_ramp_park_point; never hatch).
+    # 4. Unprotected expo — pre-attack-gate **and** pre-Roach-ball only.
+    # L56: ling-heavy packs (ZvT opening / leftover ling attack) **full-pack**
+    # the expo — tip-12 + rest-on-ramp is a Roach-era contain tool, not a
+    # ling attack. Tip-12 only while a small Roach ball is home (8–19).
+    # ≥20 Roaches: never tip-12 (L18/L20) — contain tip / HOLD until push.
     expos = _rank_expos(situation)
-    if expos:
+    roaches = int(situation.own_roach_count or 0)
+    lings = int(situation.own_ling_count or 0)
+    if expos and roaches < ROACH_BALL_EXPO_HARASS_FLOOR:
         expo = expos[0]
-        return ArmyIntent(
-            mode=ArmyMode.HARASS_EXPO,
-            target_pos=Point2((expo.x, expo.y)),
-            engage_army=False,
-            reason="unprotected_expo",
-            detachment_size=HARASS_EXPO_DETACHMENT,
-            hold_pos=None,
-        )
+        expo_pt = Point2((expo.x, expo.y))
+        if roaches <= int(LING_EXPO_FULL_PACK_ROACH_MAX) and lings >= 6:
+            return ArmyIntent(
+                mode=ArmyMode.HARASS_EXPO,
+                target_pos=expo_pt,
+                engage_army=True,
+                reason="ling_flood_expo",
+                detachment_size=None,
+                hold_pos=None,
+                force_forward=True,
+                flood_expanded=True,
+            )
+        if roaches > int(LING_EXPO_FULL_PACK_ROACH_MAX):
+            return ArmyIntent(
+                mode=ArmyMode.HARASS_EXPO,
+                target_pos=expo_pt,
+                engage_army=False,
+                reason="unprotected_expo",
+                detachment_size=HARASS_EXPO_DETACHMENT,
+                hold_pos=None,
+            )
 
     # 5. Contain scout (attack gate still closed): tip at natural; rest ramp.
     if defend_gate_open and natural is not None:
@@ -364,6 +505,44 @@ def plan_army(
         target_pos=None,
         engage_army=False,
         reason="no_combat_gate",
+    )
+
+
+def _bane_rebuild_rally(
+    own: Optional[Point2], enemy: Optional[Point2]
+) -> Optional[Point2]:
+    """Gather pad in front of our natural / toward the enemy (L42)."""
+    if isinstance(own, Point2) and isinstance(enemy, Point2):
+        try:
+            return own.towards(enemy, 28.0)
+        except Exception:
+            return own
+    return own
+
+
+def _bane_tip_home_intent(
+    situation: ArmySituation,
+    *,
+    enemy: Optional[Point2],
+    own: Optional[Point2],
+) -> ArmyIntent:
+    """
+    L41: disposable tip-2 at the enemy front; rest holds home / own ramp.
+
+    Combat replaces tip tags when they die. Rest never trickles forward.
+    """
+    watch = enemy or _point(situation.enemy_natural) or own
+    # Rest gathers in front of our natural (speed makes home-ramp too far).
+    rally = _bane_rebuild_rally(own, enemy) or own or _point(situation.own_start)
+    return ArmyIntent(
+        mode=ArmyMode.DEFEND,
+        target_pos=watch,
+        engage_army=False,
+        reason="bane_tip_scout",
+        detachment_size=CONTAIN_WATCH_DETACHMENT,
+        hold_pos=rally,
+        rest_forward=False,
+        force_forward=False,
     )
 
 
@@ -542,6 +721,8 @@ def build_army_situation_from_bot(
     enemy_expanded: bool = False,
     enemy_army_counts: Optional[Dict[str, int]] = None,
     own_ling_count: int = 0,
+    own_roach_count: int = 0,
+    own_hydra_count: int = 0,
     enemy_queen_drone_ball: bool = False,
 ) -> ArmySituation:
     """
@@ -612,6 +793,45 @@ def build_army_situation_from_bot(
     if own_lings <= 0:
         own_lings = int(_count_own_lings(bot) or 0)
 
+    own_roaches = int(own_roach_count or 0)
+    own_hydras = int(own_hydra_count or 0)
+    own_banes = 0
+    if own_roaches <= 0 or own_hydras <= 0:
+        try:
+            from sc2.ids.unit_typeid import UnitTypeId
+
+            n_r = 0
+            n_h = 0
+            n_b = 0
+            for u in list(getattr(bot, "units", None) or []):
+                tid = getattr(u, "type_id", None)
+                if tid in (UnitTypeId.ROACH, UnitTypeId.ROACHBURROWED):
+                    n_r += 1
+                elif tid == UnitTypeId.HYDRALISK:
+                    n_h += 1
+                elif tid == UnitTypeId.BANELING:
+                    n_b += 1
+            if own_roaches <= 0:
+                own_roaches = n_r
+            if own_hydras <= 0:
+                own_hydras = n_h
+            own_banes = n_b
+        except Exception:
+            pass
+
+    from src.runtime.stub_combat_controller import (
+        own_base_positions,
+        own_combat_army_body_count,
+    )
+
+    base_n = len(own_base_positions(bot))
+    combat_n = own_combat_army_body_count(
+        own_ling_count=own_lings,
+        own_roach_count=own_roaches,
+        own_baneling_count=own_banes,
+        own_hydra_count=own_hydras,
+    )
+
     return ArmySituation(
         under_threat=bool(under_threat),
         enemy_main_cleared=bool(enemy_main_cleared),
@@ -631,5 +851,9 @@ def build_army_situation_from_bot(
         enemy_expanded=bool(enemy_expanded),
         enemy_army_counts=dict(enemy_army_counts or {}),
         own_ling_count=own_lings,
+        own_roach_count=own_roaches,
+        own_hydra_count=own_hydras,
+        own_base_count=base_n,
+        own_combat_army_count=combat_n,
         enemy_queen_drone_ball=bool(enemy_queen_drone_ball),
     )

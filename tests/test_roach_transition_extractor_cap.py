@@ -63,7 +63,9 @@ def test_bank_skew_allows_second_extractor_during_roach_ball():
         vespene=20,
         larva=3,
         supply_left=12,
-        unit_counts={"DRONE": 20, "QUEEN": 2, "ROACH": 6},
+        # At rush eco + dual-gas drone cap so pref is not DRONE (extractor
+        # must win the macro slot for the bank unlock).
+        unit_counts={"DRONE": 23, "QUEEN": 2, "ROACH": 6},
         structure_counts={
             "HATCHERY": 2,
             "SPAWNINGPOOL": 1,
@@ -196,7 +198,8 @@ def test_twenty_roaches_alone_does_not_unlock_dual_gas():
     assert _phase_max_extractors(world, ROACH_TRANSITION_PIPELINE) == 1
 
 
-def test_phase_max_extractors_stays_at_two_after_forty_roaches():
+def test_phase_max_extractors_scales_with_bases_after_lair():
+    """After Lair + bank latch, allow 2 extractors per started base (not stuck at 2)."""
     from src.teacher.economy_planner import _phase_max_extractors
     from src.teacher.milestones import ROACH_TRANSITION_PIPELINE
 
@@ -213,7 +216,22 @@ def test_phase_max_extractors_stays_at_two_after_forty_roaches():
         townhall_count=2,
         upgrades={"GLIALRECONSTITUTION", "BURROW"},
     )
-    assert _phase_max_extractors(world, ROACH_TRANSITION_PIPELINE) == 2
+    # EXTRACTOR≥2 latches bank dual-gas; 2 bases → 4 seats available.
+    assert _phase_max_extractors(world, ROACH_TRANSITION_PIPELINE) == 4
+
+    three_base = WorldState(
+        minerals=600,
+        unit_counts={"DRONE": 60, "ROACH": 40, "QUEEN": 3},
+        structure_counts={
+            "HATCHERY": 3,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 3,
+            "ROACHWARREN": 1,
+            "LAIR": 1,
+        },
+        townhall_count=3,
+    )
+    assert _phase_max_extractors(three_base, ROACH_TRANSITION_PIPELINE) == 6
 
 
 def test_kernel_forces_expand_not_warren_on_one_base():

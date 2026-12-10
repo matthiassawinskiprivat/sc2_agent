@@ -79,20 +79,64 @@ def test_mop_up_prefers_known_building_over_search_waypoint():
 
 
 def test_harass_unprotected_expo():
-    """Expo tip-12 is pre-attack-gate pressure only."""
+    """Expo tip-12 is Roach-era pre-attack-gate pressure only (L56)."""
     sit = ArmySituation(
         own_start=(10.0, 10.0),
         enemy_start=(100.0, 100.0),
         own_army_power=80.0,
         enemy_army_power=200.0,  # not superior vs main army
+        own_roach_count=12,
+        own_ling_count=20,
         unprotected_expos=(
             VisibleExpo(x=90.0, y=70.0, defender_power=5.0),
         ),
     )
     intent = plan_army(sit, attack_gate_open=False)
     assert intent.mode == ArmyMode.HARASS_EXPO
+    assert intent.reason == "unprotected_expo"
     assert intent.engage_army is False
     assert float(intent.target_pos.x) == 90.0
+
+
+def test_ling_pack_full_floods_unprotected_expo_not_tip12():
+    """L56: ZvT ling attack must not tip-12 while rest sit on the ramp."""
+    sit = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        own_army_power=60.0,
+        enemy_army_power=200.0,
+        own_roach_count=0,
+        own_ling_count=16,
+        unprotected_expos=(
+            VisibleExpo(x=90.0, y=70.0, defender_power=5.0),
+        ),
+    )
+    intent = plan_army(sit, attack_gate_open=False)
+    assert intent.mode == ArmyMode.HARASS_EXPO
+    assert intent.reason == "ling_flood_expo"
+    assert intent.detachment_size is None
+    assert intent.force_forward is True
+    assert intent.engage_army is True
+
+
+def test_harass_expo_tip12_requires_roach_home():
+    """L56: tip-12 needs a small Roach ball home — not a pure ling pack."""
+    from src.teacher.army_planner import HARASS_EXPO_DETACHMENT
+
+    sit = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        own_army_power=80.0,
+        enemy_army_power=200.0,
+        own_roach_count=10,
+        own_ling_count=24,
+        unprotected_expos=(
+            VisibleExpo(x=90.0, y=70.0, defender_power=5.0),
+        ),
+    )
+    intent = plan_army(sit, attack_gate_open=False)
+    assert intent.reason == "unprotected_expo"
+    assert intent.detachment_size == HARASS_EXPO_DETACHMENT
 
 
 def test_attack_gate_beats_unprotected_expo_harass():
@@ -103,6 +147,7 @@ def test_attack_gate_beats_unprotected_expo_harass():
         enemy_natural=(80.0, 50.0),
         own_army_power=200.0,
         enemy_army_power=50.0,
+        own_roach_count=40,
         unprotected_expos=(
             VisibleExpo(x=80.0, y=50.0, defender_power=5.0),
         ),
@@ -113,6 +158,46 @@ def test_attack_gate_beats_unprotected_expo_harass():
     assert intent.detachment_size is None
     assert intent.engage_army is True
     assert float(intent.target_pos.x) == 100.0
+
+
+def test_roach_ball_suppresses_tip12_expo_harass():
+    """L20: ≥20 Roaches with gate still closed → contain tip / HOLD, never tip-12."""
+    sit = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+        own_army_power=120.0,
+        enemy_army_power=80.0,
+        own_roach_count=25,
+        unprotected_expos=(
+            VisibleExpo(x=80.0, y=50.0, defender_power=5.0),
+        ),
+    )
+    intent = plan_army(sit, attack_gate_open=False, defend_gate_open=True)
+    assert intent.reason != "unprotected_expo"
+    assert intent.mode != ArmyMode.HARASS_EXPO
+    assert intent.detachment_size != 12
+
+
+def test_post_crush_inferior_stays_defensive():
+    """L54: crushed + superior enemy → hold home, no tip-12 while rebuilding."""
+    sit = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+        own_army_power=20.0,
+        enemy_army_power=120.0,
+        remembered_enemy_power=120.0,
+        own_roach_count=5,
+        army_crushed=True,
+        unprotected_expos=(
+            VisibleExpo(x=80.0, y=50.0, defender_power=5.0),
+        ),
+    )
+    intent = plan_army(sit, attack_gate_open=False, defend_gate_open=True)
+    assert intent.mode == ArmyMode.DEFEND
+    assert intent.reason == "post_crush_rebuild"
+    assert intent.detachment_size is None
 
 
 def test_attack_gate_timing_push_beats_expo_when_weaker():
@@ -171,10 +256,44 @@ def test_defend_home_under_threat():
         own_army_power=10.0,
         unprotected_expos=(VisibleExpo(90.0, 70.0, 0.0),),
         enemy_main_cleared=True,  # threat still wins
+        own_roach_count=0,  # thin army — still recall
     )
     intent = plan_army(sit, attack_gate_open=True)
     assert intent.mode == ArmyMode.DEFEND
     assert intent.engage_army is True
+    assert float(intent.target_pos.x) == 10.0
+
+
+def test_ground_only_push_ignores_muta_home_raid():
+    """L34: Roach ball with attack gate open keeps PUSH despite Mutas at home."""
+    sit = ArmySituation(
+        under_threat=True,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        own_army_power=200.0,
+        enemy_army_power=40.0,
+        own_roach_count=40,
+        own_hydra_count=0,
+        enemy_army_counts={"MUTALISK": 8},
+    )
+    intent = plan_army(sit, attack_gate_open=True)
+    assert intent.mode == ArmyMode.PUSH_MAIN
+    assert intent.reason in ("superior_push_main", "timing_push_main")
+    assert float(intent.target_pos.x) == 100.0
+
+
+def test_ground_only_push_recalls_home_once_hydras_ready():
+    """With enough Hydras we can answer air — home DEFEND is fine."""
+    sit = ArmySituation(
+        under_threat=True,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        own_army_power=200.0,
+        own_roach_count=40,
+        own_hydra_count=8,
+    )
+    intent = plan_army(sit, attack_gate_open=True)
+    assert intent.reason == "home_under_attack"
     assert float(intent.target_pos.x) == 10.0
 
 
@@ -661,6 +780,8 @@ def test_harass_expo_sends_at_least_twelve():
         enemy_start=(100.0, 100.0),
         own_army_power=80.0,
         enemy_army_power=200.0,
+        own_roach_count=12,
+        own_ling_count=20,
         unprotected_expos=(VisibleExpo(x=90.0, y=70.0, defender_power=5.0),),
     )
     intent = plan_army(sit, attack_gate_open=False)
@@ -691,6 +812,104 @@ def test_apply_army_intent_sets_engage_flag():
     assert atk[0].engage_army is True
 
 
+def test_kernel_contain_upgrades_open_gate_at_20():
+    """L20: contain + L19 upgrades + ≥20 Roaches full-pushes (not tip-12)."""
+    switcher = make_switcher("roach_contain")
+    kernel = TeacherKernel(switcher=switcher)
+    kernel.army_situation = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+        own_army_power=250.0,
+        enemy_army_power=60.0,
+        own_roach_count=22,
+        unprotected_expos=(
+            VisibleExpo(x=80.0, y=50.0, defender_power=5.0),
+        ),
+    )
+    world = WorldState(
+        minerals=800,
+        vespene=400,
+        larva=4,
+        supply_left=40,
+        supply_used=120,
+        unit_counts={"DRONE": 40, "QUEEN": 2, "ROACH": 22},
+        structure_counts={
+            "HATCHERY": 2,
+            "LAIR": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 2,
+            "ROACHWARREN": 1,
+        },
+        townhall_count=2,
+        upgrades={
+            "GLIALRECONSTITUTION",
+            "BURROW",
+            "TUNNELINGCLAWS",
+        },
+        game_loop=9000,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+    )
+    result = kernel.step(world)
+    assert result.army_intent is not None
+    assert result.army_intent.mode == ArmyMode.PUSH_MAIN
+    assert result.army_intent.reason != "unprotected_expo"
+    assert result.army_intent.detachment_size is None
+    assert result.army_intent.engage_army is True
+    assert kernel.scout.roach_push_latched is True
+
+
+def test_kernel_contain_rebuild_after_crush_pushes_with_upgrades():
+    """L20: after crush clears latch, upgrades + ≥20 rebuild must re-push."""
+    switcher = make_switcher("roach_contain")
+    kernel = TeacherKernel(switcher=switcher)
+    kernel.scout.roach_push_latched = False
+    kernel.scout.army_crushed = True
+    kernel.army_situation = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+        own_army_power=220.0,
+        enemy_army_power=90.0,
+        own_roach_count=22,
+        unprotected_expos=(
+            VisibleExpo(x=80.0, y=50.0, defender_power=5.0),
+        ),
+    )
+    world = WorldState(
+        minerals=2000,
+        vespene=500,
+        larva=4,
+        supply_left=50,
+        supply_used=110,
+        unit_counts={"DRONE": 45, "QUEEN": 2, "ROACH": 22},
+        structure_counts={
+            "HATCHERY": 2,
+            "LAIR": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 2,
+            "ROACHWARREN": 1,
+        },
+        townhall_count=2,
+        upgrades={
+            "GLIALRECONSTITUTION",
+            "BURROW",
+            "TUNNELINGCLAWS",
+        },
+        game_loop=11000,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+    )
+    result = kernel.step(world)
+    assert result.army_intent is not None
+    assert result.army_intent.mode == ArmyMode.PUSH_MAIN
+    assert result.army_intent.reason != "unprotected_expo"
+    assert kernel.scout.roach_push_latched is True
+
+
 def test_kernel_contain_attack_gate_at_40_roaches():
     """L20: contain opens full push at 40 Roaches (not tip-12 expo)."""
     switcher = make_switcher("roach_contain")
@@ -701,6 +920,7 @@ def test_kernel_contain_attack_gate_at_40_roaches():
         enemy_natural=(80.0, 50.0),
         own_army_power=400.0,
         enemy_army_power=50.0,
+        own_roach_count=40,
         unprotected_expos=(
             VisibleExpo(x=80.0, y=50.0, defender_power=5.0),
         ),
@@ -772,6 +992,48 @@ def test_kernel_contain_attack_gate_when_supply_blocked():
     assert result.army_intent.mode == ArmyMode.PUSH_MAIN
     assert result.army_intent.detachment_size is None
     assert result.army_intent.engage_army is True
+
+
+def test_kernel_transition_attack_gate_when_supply_blocked():
+    """L20: roach_transition must not HOLD at home through Claws while maxed."""
+    switcher = make_switcher("roach_transition")
+    kernel = TeacherKernel(switcher=switcher)
+    kernel.army_situation = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+        own_army_power=300.0,
+        enemy_army_power=80.0,
+        own_roach_count=40,
+    )
+    # Upgrades incomplete — previously transition waited forever at 200/200.
+    world = WorldState(
+        minerals=5000,
+        vespene=400,
+        larva=0,
+        supply_left=0,
+        supply_used=200,
+        supply_cap=200,
+        unit_counts={"DRONE": 50, "QUEEN": 3, "ROACH": 40},
+        structure_counts={
+            "HATCHERY": 3,
+            "LAIR": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 2,
+            "ROACHWARREN": 1,
+        },
+        townhall_count=3,
+        upgrades={"GLIALRECONSTITUTION"},  # missing Burrow + Claws
+        game_loop=12000,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+    )
+    result = kernel.step(world)
+    assert result.army_intent is not None
+    assert result.army_intent.mode == ArmyMode.PUSH_MAIN
+    assert result.army_intent.engage_army is True
+    assert kernel.scout.roach_push_latched is True
 
 
 def test_world_ready_roach_counts_burrowed():
@@ -1005,3 +1267,194 @@ def test_kernel_timing_push_even_when_weaker():
     assert result.army_intent.reason == "timing_push_main"
     atk = [c for c in result.standing if c.command_type == CommandType.ATTACK]
     assert atk and atk[0].engage_army is True
+
+
+def test_kernel_bane_holds_attack_before_hooks():
+    """L39/L41: before Hooks → tip-home scout, never Baneling push."""
+    switcher = make_switcher("bane_transition")
+    kernel = TeacherKernel(switcher=switcher)
+    kernel.army_situation = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+        own_army_power=80.0,
+        enemy_army_power=40.0,
+        anti_ling_peel_latched=True,
+        enemy_army_counts={"MARINE": 6},
+    )
+    world = WorldState(
+        minerals=400,
+        vespene=250,
+        larva=4,
+        supply_left=30,
+        unit_counts={
+            "DRONE": 19,
+            "QUEEN": 1,
+            "ZERGLING": 40,
+            "BANELING": 20,
+        },
+        structure_counts={
+            "HATCHERY": 2,
+            "LAIR": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+            "BANELINGNEST": 1,
+        },
+        townhall_count=2,
+        upgrades={"ZERGLINGMOVEMENTSPEED"},  # no Hooks yet
+        game_loop=5000,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        enemy_natural=(80.0, 50.0),
+    )
+    result = kernel.step(world)
+    assert result.army_intent is not None
+    assert result.army_intent.mode != ArmyMode.PUSH_MAIN
+    assert result.army_intent.reason == "bane_tip_scout"
+    assert result.army_intent.detachment_size == 2
+
+
+def test_kernel_bane_holds_attack_before_army_size():
+    """L39: Hooks done but &lt;60 army bodies → tip-home, not push."""
+    switcher = make_switcher("bane_transition")
+    kernel = TeacherKernel(switcher=switcher)
+    kernel.army_situation = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        own_army_power=80.0,
+        enemy_army_power=40.0,
+    )
+    world = WorldState(
+        minerals=400,
+        vespene=250,
+        larva=4,
+        supply_left=30,
+        unit_counts={
+            "DRONE": 22,
+            "QUEEN": 2,
+            "ZERGLING": 20,
+            "BANELING": 10,
+        },
+        structure_counts={
+            "HATCHERY": 2,
+            "LAIR": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 2,
+            "BANELINGNEST": 1,
+        },
+        townhall_count=2,
+        upgrades={"ZERGLINGMOVEMENTSPEED", "CENTRIFICALHOOKS"},
+        game_loop=7000,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+    )
+    result = kernel.step(world)
+    assert result.army_intent is not None
+    assert result.army_intent.mode != ArmyMode.PUSH_MAIN
+    assert result.army_intent.reason == "bane_tip_scout"
+
+
+def test_kernel_bane_opens_attack_after_hooks_and_army():
+    """L39: Hooks + ≥60 Ling/Bane bodies → full push."""
+    switcher = make_switcher("bane_transition")
+    kernel = TeacherKernel(switcher=switcher)
+    kernel.army_situation = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        own_army_power=120.0,
+        enemy_army_power=40.0,
+    )
+    world = WorldState(
+        minerals=400,
+        vespene=250,
+        larva=4,
+        supply_left=30,
+        unit_counts={
+            "DRONE": 22,
+            "QUEEN": 2,
+            "ZERGLING": 50,
+            "BANELING": 12,
+        },
+        structure_counts={
+            "HATCHERY": 2,
+            "LAIR": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 2,
+            "BANELINGNEST": 1,
+        },
+        townhall_count=2,
+        upgrades={"ZERGLINGMOVEMENTSPEED", "CENTRIFICALHOOKS"},
+        game_loop=7000,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+    )
+    result = kernel.step(world)
+    assert result.army_intent is not None
+    assert result.army_intent.mode == ArmyMode.PUSH_MAIN
+    assert result.army_intent.engage_army is True
+
+
+def test_bane_wave_rebuilds_when_army_low():
+    """L42: Hooks done, Ling+Baneling bodies &lt;10, not superior → rebuild."""
+    from src.teacher.army_planner import plan_army
+
+    sit = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        own_army_power=10.0,
+        enemy_army_power=80.0,
+        own_ling_count=4,
+        own_baneling_count=2,
+        bane_wave_mode=True,
+    )
+    intent = plan_army(sit, attack_gate_open=True)
+    assert intent.reason == "bane_wave_rebuild"
+    assert intent.mode == ArmyMode.DEFEND
+    assert intent.engage_army is False
+
+
+def test_bane_wave_stays_when_superior_or_army_ok():
+    """L42: superior or ≥10 bodies (incl. 4 Lings + 12 Banelings) → push."""
+    from src.teacher.army_planner import plan_army
+
+    thin_but_strong = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        own_army_power=100.0,
+        enemy_army_power=20.0,
+        own_ling_count=4,
+        own_baneling_count=2,
+        bane_wave_mode=True,
+    )
+    assert plan_army(thin_but_strong, attack_gate_open=True).mode == ArmyMode.PUSH_MAIN
+
+    fat = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        own_army_power=40.0,
+        enemy_army_power=80.0,
+        own_ling_count=4,
+        own_baneling_count=12,
+        bane_wave_mode=True,
+    )
+    assert plan_army(fat, attack_gate_open=True).mode == ArmyMode.PUSH_MAIN
+
+
+def test_bane_tip_home_intent_refills_two():
+    """L41: tip detachment stays size 2 so combat refills dead scouts."""
+    from src.teacher.army_planner import _bane_tip_home_intent
+
+    sit = ArmySituation(
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        bane_tip_home=True,
+    )
+    from sc2.position import Point2
+
+    intent = _bane_tip_home_intent(
+        sit, enemy=Point2((100.0, 100.0)), own=Point2((10.0, 10.0))
+    )
+    assert intent.detachment_size == 2
+    assert intent.reason == "bane_tip_scout"
+    assert intent.hold_pos is not None
+    assert intent.hold_pos.distance_to(Point2((10.0, 10.0))) > 5.0

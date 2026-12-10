@@ -12,8 +12,8 @@ def test_drones_rebuild_only_after_timing_wave():
     early = WorldState(
         minerals=100,
         larva=10,
-        supply_left=20,
-        unit_counts={"DRONE": 9, "ZERGLING": 8, "OVERLORD": 2},
+        supply_left=40,
+        unit_counts={"DRONE": 9, "ZERGLING": 8, "OVERLORD": 6},
         structure_counts={"HATCHERY": 1, "SPAWNINGPOOL": 1, "EXTRACTOR": 1},
         pending_upgrades={"ZERGLINGMOVEMENTSPEED"},
         townhall_count=1,
@@ -26,8 +26,8 @@ def test_drones_rebuild_only_after_timing_wave():
     late = WorldState(
         minerals=100,
         larva=10,
-        supply_left=20,
-        unit_counts={"DRONE": 9, "ZERGLING": 20, "OVERLORD": 2},
+        supply_left=40,
+        unit_counts={"DRONE": 9, "ZERGLING": 20, "OVERLORD": 6},
         structure_counts={"HATCHERY": 1, "SPAWNINGPOOL": 1, "EXTRACTOR": 1},
         pending_upgrades={"ZERGLINGMOVEMENTSPEED"},
         townhall_count=1,
@@ -42,8 +42,8 @@ def test_queen_after_six_lings_beats_army():
     world = WorldState(
         minerals=200,
         larva=3,
-        supply_left=10,
-        unit_counts={"DRONE": 14, "ZERGLING": 12, "OVERLORD": 2},
+        supply_left=40,
+        unit_counts={"DRONE": 14, "ZERGLING": 12, "OVERLORD": 6},
         structure_counts={"HATCHERY": 1, "SPAWNINGPOOL": 1, "EXTRACTOR": 1},
         pending_upgrades={"ZERGLINGMOVEMENTSPEED"},
         townhall_count=1,
@@ -60,8 +60,8 @@ def test_ling_rush_skips_drone_goals_when_enemy_expanded():
     world = WorldState(
         minerals=400,
         larva=10,
-        supply_left=20,
-        unit_counts={"DRONE": 9, "ZERGLING": 20, "OVERLORD": 2, "QUEEN": 1},
+        supply_left=40,
+        unit_counts={"DRONE": 9, "ZERGLING": 20, "OVERLORD": 6, "QUEEN": 1},
         structure_counts={"HATCHERY": 1, "SPAWNINGPOOL": 1, "EXTRACTOR": 1},
         pending_upgrades={"ZERGLINGMOVEMENTSPEED"},
         townhall_count=1,

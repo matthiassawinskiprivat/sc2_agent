@@ -142,6 +142,8 @@ def _bot(units, enemies, *, home=Point2((10.0, 50.0)), structures=None):
         townhalls=townhalls,
         start_location=home,
         has_creep=lambda p: True,
+        mineral_field=[],
+        all_units=[],
         do=MagicMock(),
     )
 
@@ -156,8 +158,8 @@ def test_all_in_objective_prefers_townhall_over_nearby_army():
     assert picked is nexus
 
 
-def test_all_in_prefers_main_townhall_over_closer_natural():
-    """L22: pack at natural must still raze main Nexus before expo."""
+def test_all_in_prefers_expo_townhall_over_main():
+    """L22: single-ball prefers known expo over main when both are visible."""
     pack = [_roach(i, 70.0 + 0.2 * i, 50.0) for i in range(1, 9)]
     natural = _nexus(100, 72.0, 50.0)  # right next to pack
     main = _nexus(101, 95.0, 50.0)
@@ -165,10 +167,10 @@ def test_all_in_prefers_main_townhall_over_closer_natural():
     picked = select_all_in_objective(
         [natural, main],
         pack,
-        sticky_tag=100,  # sticky natural must lose while main stands
+        sticky_tag=101,  # sticky main must lose while expo stands
         objective=main_start,
     )
-    assert picked is main
+    assert picked is natural
 
 
 def test_all_in_objective_keeps_sticky_building():
@@ -215,6 +217,105 @@ def test_engage_army_true_starts_roach_all_in():
 
     assert ctrl.all_in_active is True
     assert any(r.attack.called for r in roaches)
+
+
+def _bane(tag, x, y):
+    return _unit(
+        tag,
+        UnitTypeId.BANELING,
+        x,
+        y,
+        health=30.0,
+        ground_dps=20.0,
+        ground_range=0.25,
+    )
+
+
+def _bot_with_bane_nest(units, enemies, *, home=Point2((10.0, 50.0))):
+    bot = _bot(units, enemies, home=home)
+    nest = _unit(
+        900,
+        UnitTypeId.BANELINGNEST,
+        home.x + 2.0,
+        home.y,
+        health=400.0,
+        structure=True,
+        ground_dps=0.0,
+        ground_range=0.0,
+    )
+    nest.is_ready = True
+    ready = MagicMock()
+    ready.exists = True
+    ready.__iter__ = lambda self: iter([nest])
+    ready.__len__ = lambda self: 1
+    group = MagicMock()
+    group.ready = ready
+    bot.structures = MagicMock(return_value=group)
+    return bot
+
+
+def test_engage_army_true_starts_bane_all_in():
+    """L45: attack-gate ling/bane push latches all-in (not home-park Banelings)."""
+    home = Point2((10.0, 50.0))
+    lings = [_ling(i, 18.0 + 0.2 * i, 50.0) for i in range(1, 9)]
+    banes = [_bane(100 + i, 19.0 + 0.2 * i, 50.0) for i in range(6)]
+    cc = _unit(
+        200,
+        UnitTypeId.COMMANDCENTER,
+        90.0,
+        50.0,
+        health=1500.0,
+        structure=True,
+        ground_dps=0.0,
+        ground_range=0.0,
+    )
+    bot = _bot_with_bane_nest(lings + banes, [cc], home=home)
+    ctrl = StubCombatController()
+    # Stale wave-hold used to yank Banelings home while Lings marched.
+    ctrl._holding_for_wave = True
+    cmd = Command(
+        command_type=CommandType.ATTACK,
+        target_pos=Point2((100.0, 50.0)),
+        engage_army=True,
+    )
+    ctrl.apply(bot, cmd)
+
+    assert ctrl.all_in_active is True
+    assert any(b.attack.called or b.move.called for b in banes)
+
+
+def test_bane_all_in_commits_banelings_with_lings():
+    """L45: Banelings are ordered forward with the ling ball, not left at home."""
+    home = Point2((10.0, 50.0))
+    lings = [_ling(i, 40.0 + 0.2 * i, 50.0) for i in range(1, 10)]
+    banes = [_bane(100 + i, 41.0 + 0.2 * i, 50.0) for i in range(8)]
+    cc = _unit(
+        200,
+        UnitTypeId.COMMANDCENTER,
+        90.0,
+        50.0,
+        health=1500.0,
+        structure=True,
+        ground_dps=0.0,
+        ground_range=0.0,
+    )
+    bot = _bot_with_bane_nest(lings + banes, [cc], home=home)
+    ctrl = StubCombatController()
+    cmd = Command(
+        command_type=CommandType.ATTACK,
+        target_pos=Point2((100.0, 50.0)),
+        engage_army=True,
+    )
+    ctrl.apply(bot, cmd)
+
+    assert ctrl.all_in_active is True
+    for b in banes:
+        assert b.attack.called or b.move.called, "Baneling must leave with the wave"
+        if b.move.called:
+            dest = b.move.call_args[0][0]
+            # Must not be ordered back to the home hatch.
+            if isinstance(dest, Point2):
+                assert float(dest.distance_to(home)) > 5.0
 
 
 def test_engage_army_false_does_not_auto_all_in():

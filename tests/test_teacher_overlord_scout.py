@@ -15,6 +15,7 @@ from src.teacher import scout as scout_mod
 from src.teacher.executor import TeacherExecutor
 from src.teacher.scout import (
     NATURAL_CHECK_INTERVAL_LOOPS,
+    NATURAL_PERCH_MAIN_MIN_DIST,
     NATURAL_PERCH_MIN_DIST,
     NaturalScoutPlan,
     OverlordScoutPlan,
@@ -111,11 +112,68 @@ def test_natural_scout_prefers_unpathable_with_periodic_check():
     assert float(plan.natural.distance_to(natural)) < 1e-6
 
 
+def test_natural_scout_rejects_cliff_too_close_to_enemy_main():
+    """
+    Torches Protoss Rush: a nearer cliff on the main-facing side of the natural
+    used to win the nearest-ring search and die to Adepts/Stalkers instantly.
+    Prefer the farther cliff that clears NATURAL_PERCH_MAIN_MIN_DIST.
+    """
+    enemy_main = Point2((100.0, 100.0))
+    natural = Point2((80.0, 100.0))
+    # ~10 from natural, only ~12 from main — unsafe (old winner).
+    near_main_cliff = Point2((90.5, 100.5))
+    # ~12 from natural, ~32 from main — safe.
+    away_cliff = Point2((68.5, 100.5))
+
+    def is_pathable(pos):
+        p = Point2((pos.x, pos.y))
+        if float(p.distance_to(near_main_cliff)) <= 0.75:
+            return False
+        if float(p.distance_to(away_cliff)) <= 0.75:
+            return False
+        return True
+
+    bot = SimpleNamespace(
+        enemy_start_locations=[enemy_main],
+        expansion_locations_list=[enemy_main, natural],
+        game_info=SimpleNamespace(map_ramps=[]),
+        get_terrain_height=lambda p: 8.0,
+        is_pathable=is_pathable,
+        start_location=Point2((20.0, 20.0)),
+    )
+    plan = plan_natural_overlord_scout(bot)
+    assert plan is not None
+    assert float(plan.perch.distance_to(enemy_main)) >= NATURAL_PERCH_MAIN_MIN_DIST - 1e-6
+    assert float(plan.perch.distance_to(near_main_cliff)) > 2.0
+    assert float(plan.perch.distance_to(away_cliff)) < 2.0
+    assert scout_mod.is_safe_natural_perch(bot, near_main_cliff, natural) is False
+    assert scout_mod.is_safe_natural_perch(bot, away_cliff, natural) is True
+
+
+def test_natural_scout_soft_fallback_clears_enemy_main():
+    """No safe cliff → soft offset must still clear the enemy main."""
+    enemy_main = Point2((100.0, 100.0))
+    natural = Point2((82.0, 100.0))  # natural itself is < MAIN_MIN from main
+    bot = SimpleNamespace(
+        enemy_start_locations=[enemy_main],
+        expansion_locations_list=[enemy_main, natural],
+        game_info=SimpleNamespace(map_ramps=[]),
+        get_terrain_height=lambda p: 8.0,
+        is_pathable=lambda p: True,  # no unpathable cells at all
+        start_location=Point2((20.0, 20.0)),
+    )
+    plan = plan_natural_overlord_scout(bot)
+    assert plan is not None
+    assert float(plan.perch.distance_to(natural)) >= NATURAL_PERCH_MIN_DIST - 1e-6
+    assert float(plan.perch.distance_to(enemy_main)) >= NATURAL_PERCH_MAIN_MIN_DIST - 1e-6
+
+
 def test_natural_scout_does_not_perch_on_unpathable_expansion_tile():
     """Mineral-blocker cells at the natural are unpathable — still leave them."""
     enemy_main = Point2((100.0, 100.0))
     natural = Point2((80.0, 100.0))
-    cliff = Point2((86.0, 110.0))
+    # Away from the enemy main so MAIN_MIN clearance holds.
+    cliff = Point2((68.0, 110.0))
 
     def is_pathable(pos):
         # Expansion center + nearby mineral blockers unpathable; cliff aside.
@@ -533,7 +591,7 @@ async def test_executor_first_overlord_peeks_natural_not_main_ramp():
 async def test_executor_natural_periodic_peek_then_return():
     enemy_main = Point2((100.0, 100.0))
     natural = Point2((80.0, 100.0))
-    cliff = Point2((84.0, 110.0))
+    cliff = Point2((68.0, 110.0))
 
     def is_pathable(pos):
         return abs(pos.x - cliff.x) > 0.5 or abs(pos.y - cliff.y) > 0.5
@@ -586,7 +644,7 @@ async def test_executor_leaves_natural_even_when_stopped_short_of_center():
     """Regression: OL often stops ~4–5 from the expand center — still leave."""
     enemy_main = Point2((100.0, 100.0))
     natural = Point2((80.0, 100.0))
-    cliff = Point2((84.0, 110.0))
+    cliff = Point2((68.0, 110.0))
 
     def is_pathable(pos):
         return abs(pos.x - cliff.x) > 0.5 or abs(pos.y - cliff.y) > 0.5
@@ -633,7 +691,7 @@ async def test_executor_yanks_ol_off_natural_between_peeks():
     """If the OL is still above the expand after a peek, keep ordering perch."""
     enemy_main = Point2((100.0, 100.0))
     natural = Point2((80.0, 100.0))
-    cliff = Point2((84.0, 110.0))
+    cliff = Point2((68.0, 110.0))
 
     def is_pathable(pos):
         return abs(pos.x - cliff.x) > 0.5 or abs(pos.y - cliff.y) > 0.5
@@ -670,7 +728,8 @@ async def test_executor_yanks_ol_off_natural_between_peeks():
 def test_natural_perch_never_equals_expansion_center_when_rocks_exist():
     enemy_main = Point2((100.0, 100.0))
     natural = Point2((80.0, 100.0))
-    rock = Point2((88.0, 107.0))
+    # Must clear NATURAL_PERCH_MAIN_MIN_DIST from the enemy main.
+    rock = Point2((68.0, 107.0))
 
     def is_pathable(pos):
         return float(Point2((pos.x, pos.y)).distance_to(rock)) > 0.75

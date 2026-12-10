@@ -32,6 +32,23 @@ def dist_point_to_segment(p: Point2, a: Point2, b: Point2) -> float:
     return float(((px - qx) ** 2 + (py - qy) ** 2) ** 0.5)
 
 
+def segment_param(p: Point2, a: Point2, b: Point2) -> float:
+    """
+    Unclamped parameter ``t`` along ``a``→``b`` (0 at ``a``, 1 at ``b``).
+
+    ``t < 0`` means past ``a`` away from ``b`` (e.g. leaving army already
+    behind the rest park toward our home).
+    """
+    ax, ay = float(a.x), float(a.y)
+    bx, by = float(b.x), float(b.y)
+    px, py = float(p.x), float(p.y)
+    abx, aby = bx - ax, by - ay
+    ab2 = abx * abx + aby * aby
+    if ab2 < 1e-9:
+        return 0.0
+    return ((px - ax) * abx + (py - ay) * aby) / ab2
+
+
 def _unit_perp(a: Point2, b: Point2) -> Tuple[float, float]:
     dx, dy = float(b.x) - float(a.x), float(b.y) - float(a.y)
     length = (dx * dx + dy * dy) ** 0.5
@@ -534,14 +551,20 @@ def runby_worker_dive_clear(
     main_garrison_radius: float = _MAIN_GARRISON_RADIUS,
 ) -> bool:
     """
-    True when rest may dive enemy workers: no *leaving* combatant sits on the
-    rest→main corridor, and no hard anti-ling holds the main mineral line.
+    True when rest may dive enemy workers: no combatant sits **between** rest
+    and the main on the dive corridor, and no hard anti-ling holds the main
+    mineral line.
 
     Soft / typeless units inside ``main_garrison_radius`` are ignored so a
     fogged or unknown body does not park the run-by forever. Zealot / Adept /
     Stalker / Marine / … on the line **block** the dive (L13). Adept balls
     mid-corridor still block (L12). Army parked at the natural (off corridor)
     does not.
+
+    Combatants already **behind** the rest park (``t ≤ 0`` on rest→main —
+    leaving wave brushing / past the pack toward our home) do **not** block
+    (L17): otherwise every move-out that touches the rest pack cancelled the
+    empty-main dive.
     """
     if not isinstance(rest_cen, Point2) or not isinstance(enemy_main, Point2):
         return False
@@ -553,9 +576,12 @@ def runby_worker_dive_clear(
             if unit_is_hard_anti_ling(e):
                 return False
             continue
-        if dist_point_to_segment(ep, rest_cen, enemy_main) <= float(
+        if dist_point_to_segment(ep, rest_cen, enemy_main) > float(
             corridor_clearance
         ):
+            continue
+        # Only block bodies between rest and main (toward the dive).
+        if segment_param(ep, rest_cen, enemy_main) > 0.05:
             return False
     return True
 

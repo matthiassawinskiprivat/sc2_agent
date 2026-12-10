@@ -12,9 +12,12 @@ from tools.analyze_teacher_replay import (
     bank_skew_seconds,
     build_engagements,
     contact_active,
+    count_approach_dive_move_only_under_fire,
+    diagnose_force_forward_staging_soft_lock,
     diagnose_game,
     diagnose_tunneling_claws,
     dual_gas_stall_seconds,
+    force_forward_staging_soft_lock_seconds,
     gas_bleed_with_mineral_bank_seconds,
     home_guard_move_soft_lock_seconds,
     idle_with_army_seconds,
@@ -68,6 +71,7 @@ def _sample(
     burrowed_roaches: int = 0,
     home_raid_enemies: int = 0,
     home_raid_roaches_move_only: int = 0,
+    approach_dive_move_only_under_fire: int = 0,
 ) -> Sample:
     return Sample(
         t=t,
@@ -103,6 +107,7 @@ def _sample(
         burrowed_roaches=burrowed_roaches,
         home_raid_enemies=home_raid_enemies,
         home_raid_roaches_move_only=home_raid_roaches_move_only,
+        approach_dive_move_only_under_fire=approach_dive_move_only_under_fire,
     )
 
 
@@ -220,7 +225,7 @@ def test_missing_gas_tech_flag():
 
 
 def test_baneling_morph_stall_flag():
-    """Nest + morph bank + army, zero Banelings → baneling_morph_stall."""
+    """Nest + Hooks + morph bank + army, zero Banelings → baneling_morph_stall."""
     samples = [
         _sample(
             280.0 + i,
@@ -234,6 +239,7 @@ def test_baneling_morph_stall_flag():
                 "BANELINGNEST": 1,
             },
             own_comp={"ZERGLING": 24},
+            upgrades=("CENTRIFICALHOOKS",),
         )
         for i in range(0, 60, 5)
     ]
@@ -241,6 +247,25 @@ def test_baneling_morph_stall_flag():
     assert "baneling_morph_stall" in missing_midgame_tech(samples)
     flags = diagnose_game(samples, [])
     assert "baneling_morph_stall" in flags
+    # Pre-Hooks zero Banelings is intentional gas save (L40) — not a stall.
+    samples_pre_hooks = [
+        _sample(
+            280.0 + i,
+            own=24,
+            minerals=80,
+            vespene=200,
+            structures={
+                "HATCHERY": 2,
+                "SPAWNINGPOOL": 1,
+                "EXTRACTOR": 2,
+                "BANELINGNEST": 1,
+            },
+            own_comp={"ZERGLING": 24},
+            upgrades=(),
+        )
+        for i in range(0, 60, 5)
+    ]
+    assert baneling_morph_stall_seconds(samples_pre_hooks) == 0.0
     # Banelings appearing clears the stall.
     samples_ok = [
         _sample(
@@ -255,6 +280,7 @@ def test_baneling_morph_stall_flag():
                 "BANELINGNEST": 1,
             },
             own_comp={"ZERGLING": 16, "BANELING": 8},
+            upgrades=("CENTRIFICALHOOKS",),
         )
         for i in range(0, 60, 5)
     ]
@@ -398,6 +424,107 @@ def test_home_guard_move_soft_lock_flag():
     assert home_guard_move_soft_lock_seconds(samples) >= 8.0
     flags = diagnose_game(samples, [])
     assert "home_guard_move_soft_lock" in flags
+
+
+def test_force_forward_staging_soft_lock_from_samples():
+    """L32 Torches: sustained move-only under fire on the approach."""
+    samples = [
+        _sample(
+            120.0 + i,
+            own=10,
+            enemy=1,
+            own_comp={"ZERGLING": 10},
+            dist_to_enemy_main=28.0,
+            approach_dive_move_only_under_fire=6,
+            contact=True,
+            local_enemy=1,
+        )
+        for i in range(0, 12, 2)
+    ]
+    assert force_forward_staging_soft_lock_seconds(samples) >= 6.0
+    assert diagnose_force_forward_staging_soft_lock(samples, []) == [
+        "force_forward_staging_soft_lock"
+    ]
+    flags = diagnose_game(samples, [])
+    assert "force_forward_staging_soft_lock" in flags
+
+
+def test_force_forward_staging_soft_lock_from_onesided_engagement():
+    """Early ling pack bleeds HP, deals none, on the approach band."""
+    samples = [
+        _sample(
+            129.0 + i,
+            own=10,
+            enemy=1,
+            own_comp={"ZERGLING": 10},
+            dist_to_enemy_main=28.0,
+            own_hp=350.0 - 10.0 * i,
+            enemy_hp=45.0,
+            contact=True,
+            local_enemy=1,
+        )
+        for i in range(0, 10, 2)
+    ]
+    eng = Engagement(
+        start_t=129.0,
+        end_t=137.0,
+        start_loop=0,
+        end_loop=100,
+        own_n_start=10,
+        own_n_peak=10,
+        own_n_end=9,
+        enemy_n_start=1,
+        enemy_n_peak=1,
+        own_comp_start={"ZERGLING": 10},
+        enemy_comp_start={"MARINE": 1},
+        own_comp_peak={"ZERGLING": 10},
+        enemy_comp_peak={"MARINE": 1},
+        own_hp_lost=60.7,
+        enemy_hp_lost=0.0,
+        underdog_frac=0.0,
+        siege_while_army_frac=0.0,
+        samples=4,
+    )
+    assert diagnose_force_forward_staging_soft_lock(samples, [eng]) == [
+        "force_forward_staging_soft_lock"
+    ]
+    flags = diagnose_game(samples, [eng])
+    assert "force_forward_staging_soft_lock" in flags
+
+
+def test_count_approach_dive_move_only_under_fire():
+    main = (100.0, 100.0)
+
+    def _move_order():
+        return SimpleNamespace(ability=SimpleNamespace(name="MOVE"))
+
+    def _ling(x, y, *, move_only=True):
+        u = SimpleNamespace(
+            type_id=SimpleNamespace(name="ZERGLING"),
+            position=SimpleNamespace(x=x, y=y),
+            orders=[_move_order()] if move_only else [],
+            distance_to=lambda other, _x=x, _y=y: (
+                ((_x - float(other.position.x)) ** 2 + (_y - float(other.position.y)) ** 2)
+                ** 0.5
+            ),
+        )
+        return u
+
+    marine = SimpleNamespace(
+        type_id=SimpleNamespace(name="MARINE"),
+        position=SimpleNamespace(x=75.0, y=75.0),
+    )
+    # On approach (~35 from main), move-only, in contact with Marine.
+    near = [_ling(72.0 + i, 72.0) for i in range(5)]
+    # Deep in main — excluded from approach band.
+    deep = [_ling(98.0, 98.0)]
+    # Far from Marine — move-only but not under fire.
+    far = [_ling(60.0, 60.0)]
+    far[0].distance_to = lambda other: 40.0
+    n = count_approach_dive_move_only_under_fire(
+        near + deep + far, [marine], main, contact_radius=15.0
+    )
+    assert n == 5
 
 
 def test_tunneling_claws_unused_flag():

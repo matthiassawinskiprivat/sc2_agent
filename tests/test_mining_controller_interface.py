@@ -97,6 +97,52 @@ def test_local_minerals_includes_all_base_lines():
     assert {int(m.tag) for m in local} == {1, 2}
 
 
+def test_local_minerals_blocks_long_distance_when_can_afford_expand():
+    """Mined-out local lines must not walk the map when minerals ≥ Hatch cost."""
+    th = MagicMock()
+    th.tag = 100
+    th.position = Point2((0.0, 0.0))
+    bot = MagicMock()
+    bot.townhalls = [th]
+    bot._allow_long_distance_mining = False
+
+    empty_local = MagicMock()
+    empty_local.tag = 1
+    empty_local.mineral_contents = 0
+    empty_local.distance_to = lambda p: 5.0
+    far = MagicMock()
+    far.tag = 2
+    far.mineral_contents = 1500
+    far.distance_to = lambda p: 50.0
+    bot.mineral_field = [empty_local, far]
+    bot.all_units = []
+
+    assert _local_minerals(bot, radius=15.0) == []
+
+
+def test_local_minerals_allows_long_distance_when_cannot_afford_expand():
+    """Only when the Teacher opts in (cannot afford Hatch) fall back to map minerals."""
+    th = MagicMock()
+    th.tag = 100
+    th.position = Point2((0.0, 0.0))
+    bot = MagicMock()
+    bot.townhalls = [th]
+    bot._allow_long_distance_mining = True
+
+    empty_local = MagicMock()
+    empty_local.tag = 1
+    empty_local.mineral_contents = 0
+    empty_local.distance_to = lambda p: 5.0
+    far = MagicMock()
+    far.tag = 2
+    far.mineral_contents = 1500
+    far.distance_to = lambda p: 50.0
+    bot.mineral_field = [empty_local, far]
+    bot.all_units = []
+
+    assert _local_minerals(bot, radius=15.0) == [far]
+
+
 def test_scripted_mining_reissues_when_idle():
     bot = MagicMock()
     worker = MagicMock()

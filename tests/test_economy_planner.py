@@ -3,6 +3,7 @@
 from src.teacher.economy_planner import (
     MacroPreference,
     MilestoneStatus,
+    clamp_gas_for_mineral_recovery,
     drone_cap,
     milestone_status,
     optimal_gas_workers,
@@ -137,6 +138,38 @@ def test_expand_does_not_block_drones_under_cap():
     # Second extractor already started → dual-gas sticky → 16*2+3*2=38.
     assert intent.drone_cap == 38
     assert intent.macro_preference == MacroPreference.DRONE
+
+
+def test_mineral_saturate_soft_done_unlocks_glial_when_dual_bank_floats():
+    """
+    Resource efficiency: huge dual bank must not wait for perfect 16/base.
+
+    Ultralove Protoss Power loss: ~2890/1668 at 10:00 with Lair + warren while
+    MINERAL_SATURATE forced DRONE-only — Glial never started, gas sat unused.
+    """
+    from src.teacher.milestones import ROACH_CONTAIN_PIPELINE
+
+    world = WorldState(
+        minerals=2700,
+        vespene=1600,
+        larva=4,
+        supply_left=20,
+        unit_counts={"DRONE": 23, "ROACH": 20, "QUEEN": 2},
+        structure_counts={
+            "HATCHERY": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 3,
+            "ROACHWARREN": 1,
+            "LAIR": 1,
+        },
+        townhall_count=2,
+    )
+    intent = plan_economy(world, ROACH_CONTAIN_PIPELINE, army_tech_ready=True)
+    assert intent.primary_id == "glial"
+    assert intent.macro_preference == MacroPreference.PRIMARY
+    assert milestone_status(
+        world, next(m for m in ROACH_CONTAIN_PIPELINE.milestones if m.id == "glial")
+    ) == MilestoneStatus.AFFORDABLE
 
 
 def test_army_floor_interleave_can_pick_army():
@@ -781,3 +814,61 @@ def test_kernel_applies_gas_and_drone_macro():
     if result.economy_intent.macro_preference == MacroPreference.DRONE:
         assert result.macro is not None
         assert result.macro.unit_type_id.name == "DRONE"
+
+
+def test_clamp_gas_for_mineral_recovery_g19():
+    assert clamp_gas_for_mineral_recovery(4, 3) == 0
+    assert clamp_gas_for_mineral_recovery(9, 6) == 0
+    assert clamp_gas_for_mineral_recovery(10, 6) == 4  # reserve 6 minerals
+    assert clamp_gas_for_mineral_recovery(20, 3) == 3
+
+
+def test_e6_critical_drones_prefer_drone_rebuild():
+    """E6: after militia wipe, refill drones (and gas=0) before army/upgrades."""
+    world = WorldState(
+        minerals=50,
+        vespene=80,
+        larva=4,
+        supply_left=20,
+        unit_counts={"DRONE": 4, "QUEEN": 2, "ROACH": 0},
+        structure_counts={
+            "HATCHERY": 2,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+            "ROACHWARREN": 1,
+        },
+        townhall_count=2,
+        army_crushed=True,
+        under_threat=False,
+    )
+    intent = plan_economy(
+        world, ROACH_TRANSITION_PIPELINE, army_tech_ready=True, alternate_tick=0
+    )
+    assert intent.gas_workers == 0
+    assert intent.macro_preference == MacroPreference.DRONE
+
+
+def test_e6_crushed_rebuilds_drones_then_army_before_research():
+    """E6: at drone cap with crushed ball, army beats affordable RESEARCH."""
+    world = WorldState(
+        minerals=200,
+        vespene=200,
+        larva=4,
+        supply_left=40,
+        # Cap ~38; army below floor; Glial is next after mineral sat.
+        unit_counts={"DRONE": 38, "QUEEN": 2, "ROACH": 20},
+        structure_counts={
+            "HATCHERY": 2,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 2,
+            "ROACHWARREN": 1,
+            "LAIR": 1,
+        },
+        townhall_count=2,
+        army_crushed=True,
+    )
+    intent = plan_economy(
+        world, ROACH_TRANSITION_PIPELINE, army_tech_ready=True, alternate_tick=0
+    )
+    assert intent.primary_id == "glial"
+    assert intent.macro_preference == MacroPreference.ARMY

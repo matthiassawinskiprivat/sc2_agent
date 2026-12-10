@@ -9,6 +9,8 @@ from src.teacher.world_state import WorldState
 OVERLORD_SUPPLY = 8
 OVERLORD_MINERALS = 100
 MAX_OVERLORDS_PER_TICK = 4
+# SC2 hard supply ceiling — further Overlords do not raise the cap.
+MAX_SUPPLY_CAP = 200
 
 # Supply consumed per larva order (matches ``executor._train_cost``).
 _UNIT_SUPPLY_PER_LARVA = {
@@ -79,6 +81,21 @@ def _affordable_orders(
     return max(0, min(by_larva, by_min, by_gas))
 
 
+def overlord_cap_headroom(world: WorldState) -> int:
+    """
+    How many *new* Overlords can still raise ``supply_cap``.
+
+    SC2 caps supply at ``MAX_SUPPLY_CAP`` (200). Pending cocoons count as
+    already reserved headroom so we do not keep morphing OLs into a full cap.
+    """
+    cap = max(0, int(getattr(world, "supply_cap", 0) or 0))
+    pending = max(0, int(world.pending("OVERLORD") or 0))
+    room = int(MAX_SUPPLY_CAP) - cap - pending * int(OVERLORD_SUPPLY)
+    if room <= 0:
+        return 0
+    return int(room) // int(OVERLORD_SUPPLY)
+
+
 def overlords_to_build(
     world: WorldState,
     *,
@@ -92,8 +109,13 @@ def overlords_to_build(
     Overlords, remaining affordable larva dumps of ``next_unit`` still fit in
     ``supply_left + (pending + o) * 8`` with a ``min_left`` safety buffer.
 
-    Returns 0 when already safe (or we cannot afford any Overlord).
+    Returns 0 when already safe, when the 200 supply cap is full (or pending
+    will fill it), or when we cannot afford any Overlord.
     """
+    headroom = overlord_cap_headroom(world)
+    if headroom <= 0:
+        return 0
+
     unit = str(next_unit or infer_next_army_unit(world)).upper()
     supply_per = int(_UNIT_SUPPLY_PER_LARVA.get(unit, 2))
     larva = max(0, int(world.larva or 0))
@@ -105,6 +127,7 @@ def overlords_to_build(
 
     max_o = min(
         MAX_OVERLORDS_PER_TICK,
+        headroom,
         larva,
         minerals // OVERLORD_MINERALS if minerals >= OVERLORD_MINERALS else 0,
     )

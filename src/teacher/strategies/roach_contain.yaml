@@ -25,6 +25,8 @@ goals:
     type: have
     unit: SPAWNINGPOOL
     count: 1
+    # E8: stock tech — rebuild if destroyed (gap also boosts to prio 4 in code).
+    priority: 8
 
   - id: extractor
     type: have
@@ -82,6 +84,8 @@ goals:
         ROACH: 20
     priority: 12
 
+  # Opening dual/triple gas after the Roach ball; further extractors scale
+  # with bases via planner ``_phase_max_extractors`` (2 per Hatch after Lair).
   - id: extractors_three
     type: have
     unit: EXTRACTOR
@@ -95,6 +99,101 @@ goals:
       ready:
         ROACH: 20
     priority: 13
+
+  - id: extractors_per_base
+    type: have
+    unit: EXTRACTOR
+    count: 2
+    count_per: HATCHERY
+    after:
+      ready:
+        LAIR: 1
+        EXTRACTOR: 2
+    when:
+      minerals_gte: 501
+    priority: 13
+
+  # L49: Siege Tanks → Overlord speed (no 2-base gate — vision for the push).
+  - id: overlord_speed_vs_tanks
+    type: research
+    upgrade: OVERLORDSPEED
+    after:
+      ready:
+        LAIR: 1
+    when:
+      enemy_siege_tanks: true
+    priority: 9
+
+  # After Glial (12) — hatch-side OL speed must not steal warren research.
+  - id: overlord_speed
+    type: research
+    upgrade: OVERLORDSPEED
+    after:
+      ready:
+        LAIR: 1
+    when:
+      townhall_gte: 2
+    priority: 13
+
+  # L43: cloaked / burrowed → Overseers (1 per 5) + OL speed.
+  - id: overlord_speed_vs_cloak
+    type: research
+    upgrade: OVERLORDSPEED
+    after:
+      ready:
+        LAIR: 1
+    when:
+      enemy_cloak: true
+    priority: 8
+
+  - id: overseer_vs_cloak
+    type: have
+    unit: OVERSEER
+    count: 1
+    count_from: ENEMY_CLOAKED
+    after:
+      ready:
+        LAIR: 1
+        OVERLORD: 1
+    when:
+      enemy_cloak: true
+    priority: 10
+
+  # L44: enemy air → home Hydra Den (L34 = do not stall the *push* mid-map).
+  - id: hydra_den
+    type: have
+    unit: HYDRALISKDEN
+    count: 1
+    after:
+      ready:
+        LAIR: 1
+        SPAWNINGPOOL: 1
+    when:
+      enemy_air: true
+      minerals_gte: 500
+    priority: 9
+
+  - id: hydras_anti_air
+    type: have
+    unit: HYDRALISK
+    count: 8
+    count_from: ENEMY_AIR
+    after:
+      ready:
+        HYDRALISKDEN: 1
+    when:
+      enemy_air: true
+    priority: 10
+
+  - id: army_anti_air
+    type: compose
+    units: [HYDRALISK, ROACH]
+    after:
+      ready:
+        HYDRALISKDEN: 1
+    when:
+      enemy_air: true
+    priority: 14
 
   - id: glial
     type: research
@@ -145,6 +244,19 @@ goals:
       minerals_gte: 300
     priority: 15
 
+  # Further bases when minerals bank (planner EXPAND_BANK also drives this;
+  # no townhall_lt ceiling — season-2 matrix sat on 3 Hatch with idle bank).
+  - id: expand_bank_spend
+    type: expand_map
+    after:
+      ready:
+        LAIR: 1
+        ROACH: 20
+    when:
+      townhall_gte: 3
+      minerals_gte: 500
+    priority: 12
+
   - id: queens_per_base
     type: have
     unit: QUEEN
@@ -172,9 +284,9 @@ goals:
         ROACHWARREN: 1
     priority: 14
 
-  # Full push once the Roach ball is real. 60 was unreachable at 200/200 with
-  # saturated drones (replay tip-12 forever at ~55 Roaches). 40 + supply-block
-  # override in the kernel (L20) so a maxed army always commits together.
+  # Full push once the Roach ball is real. YAML floor is 40; kernel also opens
+  # on supply-block ≥20 or L19 upgrades + ≥20 (L20) so tip-12 cannot steal the
+  # upgraded / rebuilt ball (season-2 matrix chat_tip12_blocks_roach_push).
   - id: attack
     type: attack_main
     when:

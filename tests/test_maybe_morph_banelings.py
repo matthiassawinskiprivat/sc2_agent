@@ -1,16 +1,20 @@
-"""Baneling morph runs every frame when nest+gas are up (non-macro)."""
+"""Baneling morph: nest+gas, gated by Centrifugal Hooks / under_threat (L40)."""
 
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 from sc2.ids.ability_id import AbilityId
 from sc2.ids.unit_typeid import UnitTypeId
+from sc2.ids.upgrade_id import UpgradeId
+from sc2.position import Point2
 from sc2.unit_command import UnitCommand
 
+from src.teacher.composition import unit_producible
 from src.teacher.executor import TeacherExecutor, _RawAbilityId
+from src.teacher.world_state import WorldState
 
 
-def _lings(n: int):
+def _lings(n: int, *, positions=None):
     lings = []
     for i in range(n):
         ling = MagicMock()
@@ -18,6 +22,8 @@ def _lings(n: int):
         ling.type_id = UnitTypeId.ZERGLING
         ling.is_ready = True
         ling.__call__ = MagicMock(return_value=f"morph-{i}")
+        if positions is not None and i < len(positions):
+            ling.position = positions[i]
         # object.__new__(UnitCommand) path needs a real-looking Unit class name
         # only when type(ling).__name__ == "Unit"; MagicMock is fine for raw path.
         lings.append(ling)
@@ -28,46 +34,114 @@ def _lings(n: int):
     return lings, group
 
 
-def test_maybe_morph_banelings_calls_morph_when_nest_and_gas():
-    async def _run():
-        bot = MagicMock()
-        nest = MagicMock()
-        nest.is_ready = True
-        ready = MagicMock()
-        ready.exists = True
-        ready.__iter__ = lambda self: iter([nest])
-        group = MagicMock()
-        group.ready = ready
-        bot.structures = MagicMock(return_value=group)
-        bot.minerals = 200
-        bot.vespene = 100
+def _bot_with_nest(*, minerals=200, vespene=100, hooks=False):
+    bot = MagicMock()
+    nest = MagicMock()
+    nest.is_ready = True
+    ready = MagicMock()
+    ready.exists = True
+    ready.__iter__ = lambda self: iter([nest])
+    group = MagicMock()
+    group.ready = ready
+    bot.structures = MagicMock(return_value=group)
+    bot.minerals = minerals
+    bot.vespene = vespene
+    bot.state = MagicMock()
+    bot.state.upgrades = {UpgradeId.CENTRIFICALHOOKS} if hooks else set()
+    return bot
 
+
+def test_maybe_morph_banelings_allows_after_hooks():
+    async def _run():
+        bot = _bot_with_nest(hooks=True)
         ex = TeacherExecutor()
         ex._morph_banelings = AsyncMock()
-        await ex._maybe_morph_banelings(bot)
+        await ex._maybe_morph_banelings(bot, under_threat=False)
         ex._morph_banelings.assert_awaited()
         assert ex._morph_banelings.await_args[0][1] == 4  # min(8, 100//25, 200//25)
 
     asyncio.run(_run())
 
 
+def test_maybe_morph_banelings_skips_before_hooks_without_threat():
+    async def _run():
+        bot = _bot_with_nest(hooks=False)
+        ex = TeacherExecutor()
+        ex._morph_banelings = AsyncMock()
+        await ex._maybe_morph_banelings(bot, under_threat=False)
+        ex._morph_banelings.assert_not_awaited()
+
+    asyncio.run(_run())
+
+
+def test_maybe_morph_banelings_allows_before_hooks_under_threat():
+    async def _run():
+        bot = _bot_with_nest(hooks=False)
+        ex = TeacherExecutor()
+        ex._morph_banelings = AsyncMock()
+        await ex._maybe_morph_banelings(bot, under_threat=True)
+        ex._morph_banelings.assert_awaited()
+
+    asyncio.run(_run())
+
+
+def test_baneling_not_producible_before_hooks_without_threat():
+    world = WorldState(
+        minerals=200,
+        vespene=100,
+        unit_counts={"ZERGLING": 12},
+        structure_counts={"BANELINGNEST": 1},
+        under_threat=False,
+    )
+    assert unit_producible(world, "BANELING") is False
+    world.under_threat = True
+    assert unit_producible(world, "BANELING") is True
+    world.under_threat = False
+    world.upgrades = {"CENTRIFICALHOOKS"}
+    assert unit_producible(world, "BANELING") is True
+
+
 def test_maybe_morph_banelings_skips_without_gas():
     async def _run():
-        bot = MagicMock()
-        nest = MagicMock()
-        ready = MagicMock()
-        ready.exists = True
-        ready.__iter__ = lambda self: iter([nest])
-        group = MagicMock()
-        group.ready = ready
-        bot.structures = MagicMock(return_value=group)
-        bot.minerals = 200
-        bot.vespene = 10
-
+        bot = _bot_with_nest(vespene=10, hooks=True)
         ex = TeacherExecutor()
         ex._morph_banelings = AsyncMock()
         await ex._maybe_morph_banelings(bot)
         ex._morph_banelings.assert_not_awaited()
+
+    asyncio.run(_run())
+
+
+def test_morph_banelings_prefers_home_lings_not_enemy_base():
+    """L46: morph near-Hatch Lings; leave tip Lings in the enemy base alone."""
+
+    async def _run():
+        home = Point2((10.0, 10.0))
+        enemy = Point2((100.0, 100.0))
+        th = MagicMock()
+        th.position = home
+        bot = MagicMock()
+        bot.minerals = 500
+        bot.vespene = 200
+        bot.actions = []
+        bot.unit_tags_received_action = set()
+        bot.client = None
+        bot.townhalls = [th]
+        bot.enemy_start_locations = [enemy]
+        # Tags 1–4 home; 5–8 already in the enemy main.
+        positions = [
+            Point2((12.0 + i, 10.0)) for i in range(4)
+        ] + [Point2((95.0 + i, 100.0)) for i in range(4)]
+        lings, group = _lings(8, positions=positions)
+        bot.units = MagicMock(return_value=group)
+        bot.do = MagicMock(return_value=True)
+
+        ex = TeacherExecutor()
+        ex._baneling_morph_ability_id = 4119
+        await ex._morph_banelings(bot, 8)
+        # Reserve 2 of 8 → can morph 6, but only 4 home candidates.
+        assert set(ex._baneling_morph_until) == {1, 2, 3, 4}
+        assert {5, 6, 7, 8}.isdisjoint(ex._baneling_morph_until)
 
     asyncio.run(_run())
 

@@ -114,9 +114,8 @@ class TeacherKernel:
             # home. Only while leftover Lings (or Banelings) remain — Roaches
             # never join tip/rest (L18). Drop once crushed, once the Roach
             # attack gate opens (upgrades done → L19 full push), or once the
-            # upgrade suite is finished even if the YAML gap lags. Bane keeps
-            # run-by until crushed — its YAML ATTACK gates fire on leftover
-            # Lings and would otherwise clear tip/3rd staging.
+            # upgrade suite is finished even if the YAML gap lags. Bane uses
+            # tip-home scout until Hooks + ≥60 army (L39/L41), not ling run-by.
             crushed = bool(getattr(self.scout, "army_crushed", False))
             leftover_lings = (
                 int(world.ready("ZERGLING") or 0)
@@ -133,7 +132,9 @@ class TeacherKernel:
             # Once open, latch until the Roach ball is wiped — ready-count
             # flicker / home-defend / overlord supply wobble used to flip
             # PUSH_MAIN ↔ tip-12 every few seconds and throw away maxed games.
+            # ``ready("ROACH")`` already includes burrowed (WorldState.ready).
             roaches = int(world.ready("ROACH") or 0)
+            hydras = int(world.ready("HYDRALISK") or 0)
             _ROACH_PUSH_CLEAR = 8  # below rebound floor → ball is dead
             if active.name not in ("roach_contain", "roach_transition"):
                 self.scout.roach_push_latched = False
@@ -147,15 +148,17 @@ class TeacherKernel:
                     int(world.supply_left) <= 2
                     and int(world.supply_used) >= 160
                 )
-                if active.name == "roach_contain" and (
-                    roaches >= 40 or (supply_blocked and roaches >= 20)
-                ):
+                # L19 upgrades + ≥20 Roaches opens the gate for BOTH contain
+                # and transition (contain used to wait for 40 and tip-12 the
+                # upgraded ball after a crush rebuild — season-2 matrix).
+                # L20 supply-block (≥20 Roaches at ~max supply) must also open
+                # for transition — otherwise the ball HOLDs on the home ramp
+                # for the whole Glial→Burrow→Claws research chain.
+                if roach_upgrades_done and roaches >= 20:
                     attack_gate = True
-                elif (
-                    active.name == "roach_transition"
-                    and roach_upgrades_done
-                    and roaches >= 20
-                ):
+                elif supply_blocked and roaches >= 20:
+                    attack_gate = True
+                elif active.name == "roach_contain" and roaches >= 40:
                     attack_gate = True
             if attack_gate and active.name in (
                 "roach_contain",
@@ -164,14 +167,23 @@ class TeacherKernel:
                 self.scout.roach_push_latched = True
             if bool(getattr(self.scout, "roach_push_latched", False)):
                 attack_gate = True
+            # L39: bane_transition Baneling push waits for Centrifugal Hooks
+            # **and** ≥60 Ling+Baneling army bodies. Tip-home scout until then.
+            from src.teacher.milestones import (
+                BANE_ATTACK_ARMY,
+                bane_army_count,
+            )
+
+            bane_hooks_done = world.has_upgrade("CENTRIFICALHOOKS")
+            bane_army_n = bane_army_count(world)
+            if active.name == "bane_transition":
+                if bane_hooks_done and bane_army_n >= int(BANE_ATTACK_ARMY):
+                    attack_gate = True
+                else:
+                    attack_gate = False
             ling_runby = (
                 bool(sit.ling_runby)
                 or active.name == "ling_rush"
-                or (
-                    active.name == "bane_transition"
-                    and not crushed
-                    and leftover_lings
-                )
                 or (
                     active.name in ("roach_transition", "roach_contain")
                     and not crushed
@@ -180,6 +192,16 @@ class TeacherKernel:
                     and leftover_lings
                 )
             )
+            # L41: tip-2 enemy vision + rest home until the Baneling wave gate.
+            bane_tip_home = (
+                active.name == "bane_transition"
+                and not crushed
+                and not attack_gate
+            )
+            bane_wave_mode = (
+                active.name == "bane_transition" and bool(bane_hooks_done)
+            )
+            bane_n = int(world.ready("BANELING") or 0)
             # Dive the MAIN until Zealot/Adept on a 1-base; tip/run-by peel.
             # If they already expanded: keep committing the ling flood.
             # enemy_hard_defense is latched — FoW must not clear the peel.
@@ -217,6 +239,22 @@ class TeacherKernel:
             ling_commit_dive = bool(ling_runby) and (
                 enemy_expanded or not forces_peel
             )
+            from src.runtime.stub_combat_controller import (
+                own_combat_army_body_count,
+            )
+
+            own_bases = max(
+                int(getattr(sit, "own_base_count", 0) or 0),
+                int(world.ready("HATCHERY") or 0)
+                + int(world.ready("LAIR") or 0)
+                + int(world.ready("HIVE") or 0),
+            )
+            combat_bodies = own_combat_army_body_count(
+                own_ling_count=own_lings,
+                own_roach_count=roaches,
+                own_baneling_count=bane_n,
+                own_hydra_count=hydras,
+            )
             sit = ArmySituation(
                 under_threat=bool(self.under_threat),
                 enemy_main_cleared=bool(
@@ -239,7 +277,15 @@ class TeacherKernel:
                 enemy_expanded=enemy_expanded,
                 enemy_army_counts=army_counts,
                 own_ling_count=own_lings,
+                own_roach_count=roaches,
+                own_hydra_count=hydras,
+                own_baneling_count=bane_n,
+                own_base_count=own_bases,
+                own_combat_army_count=combat_bodies,
                 enemy_queen_drone_ball=queen_drone_ball,
+                bane_tip_home=bane_tip_home,
+                bane_wave_mode=bane_wave_mode,
+                army_crushed=bool(crushed),
             )
             army_intent = plan_army(
                 sit,
@@ -317,6 +363,101 @@ def _own_point(world: WorldState) -> Optional[Point2]:
     return Point2((float(world.own_start[0]), float(world.own_start[1])))
 
 
+def _preserve_urgent_yaml_macro(
+    world: WorldState,
+    macro_gap: Optional[Gap],
+    macro_cmd: Optional[Command],
+    new_macro: Optional[Command],
+) -> Optional[Command]:
+    """
+    Keep detection / anti-air / destroyed-tech YAML macros over army / upgrades.
+
+    - E8: rebuild missing core tech (pool / warren / nest / Lair / …)
+    - L43: Overseer morph (1 per 5 cloaked) + Overlord speed after Lair
+    - L44: Hydralisk Den / Hydras when ``enemy_air`` (home tech — L34 only
+      forbids stalling the *push* mid-map for AA)
+
+    Never steal **DRONE/QUEEN** saturate, **ARMY** compose, or **G14 dual-gas
+    EXTRACTOR** for Overlord speed — floating banks / under-drone mains /
+    Roach production beat OL mobility unless cloak/tanks latch OL speed.
+    E8 core-tech rebuild never overrides DRONE/QUEEN/EXPAND phase lock
+    (warren missing mid-saturate is normal BO; phase lock would wipe it to
+    None and stall drones).
+    """
+    if macro_gap is None or macro_cmd is None:
+        return new_macro
+    from src.teacher.goals import CORE_TECH_REBUILD
+
+    gap_unit = str(getattr(macro_gap, "unit", "") or "").upper()
+    gap_up = str(getattr(macro_gap, "upgrade", "") or "").upper()
+    kind = str(getattr(macro_gap, "kind", "") or "").upper()
+
+    def _is_drone_queen_or_expand(cmd: Optional[Command]) -> bool:
+        if cmd is None:
+            return False
+        if cmd.command_type == CommandType.EXPAND:
+            return True
+        if (
+            cmd.command_type == CommandType.BUILD
+            and cmd.unit_type_id == UnitTypeId.HATCHERY
+        ):
+            return True
+        return cmd.command_type == CommandType.TRAIN and cmd.unit_type_id in (
+            UnitTypeId.DRONE,
+            UnitTypeId.QUEEN,
+        )
+
+    def _is_army_or_extractor(cmd: Optional[Command]) -> bool:
+        if cmd is None:
+            return False
+        if (
+            cmd.command_type == CommandType.BUILD
+            and cmd.unit_type_id == UnitTypeId.EXTRACTOR
+        ):
+            return True
+        return cmd.command_type == CommandType.TRAIN and cmd.unit_type_id in (
+            UnitTypeId.ROACH,
+            UnitTypeId.ZERGLING,
+            UnitTypeId.HYDRALISK,
+            UnitTypeId.BANELING,
+        )
+
+    # E8: destroyed / missing stock tech beats ARMY TRAIN and RESEARCH PRIMARY,
+    # but not drone/queen saturate or the natural expand.
+    if (
+        kind == "BUILD"
+        and gap_unit in CORE_TECH_REBUILD
+        and int(world.total(gap_unit) or 0) < 1
+    ):
+        if _is_drone_queen_or_expand(new_macro):
+            return new_macro
+        return macro_cmd
+    if kind in ("TRAIN", "MORPH") and gap_unit == "OVERSEER":
+        return macro_cmd
+    if kind == "RESEARCH" and gap_up == "OVERLORDSPEED":
+        # L43/L49: cloak / tanks → OL speed is urgent over army.
+        urgent_ol = bool(getattr(world, "enemy_cloak", False)) or bool(
+            getattr(world, "enemy_siege_tanks", False)
+        )
+        if _is_drone_queen_or_expand(new_macro):
+            return new_macro
+        if (
+            new_macro is not None
+            and new_macro.command_type == CommandType.BUILD
+            and new_macro.unit_type_id == UnitTypeId.EXTRACTOR
+        ):
+            return new_macro
+        if not urgent_ol and _is_army_or_extractor(new_macro):
+            return new_macro
+        return macro_cmd
+    if bool(getattr(world, "enemy_air", False)):
+        if kind == "BUILD" and gap_unit == "HYDRALISKDEN":
+            return macro_cmd
+        if kind == "TRAIN" and gap_unit == "HYDRALISK":
+            return macro_cmd
+    return new_macro
+
+
 def apply_economy_intent(
     world: WorldState,
     pipe: StrategyPipeline,
@@ -368,8 +509,27 @@ def apply_economy_intent(
             cmd = command_for_milestone(lookahead, world)
             if cmd is not None:
                 new_macro = cmd
+    elif pref == MacroPreference.EXPAND_BANK:
+        # Stranded mineral bank → next Hatch (planner-driven; no YAML townhall_lt).
+        from src.teacher.milestones import Milestone
+
+        cmd = command_for_milestone(
+            Milestone(
+                "expand_bank",
+                "EXPAND",
+                unit="HATCHERY",
+                count=max(1, int(world.townhalls_committed()) + 1),
+                cost_minerals=300,
+            ),
+            world,
+        )
+        if cmd is not None:
+            new_macro = cmd
     elif pref in (MacroPreference.DRONE, MacroPreference.ARMY):
         # Supply stays on YAML; expand while banking (larva empty) stays on YAML.
+        # E8/L43/L44 urgent YAML (core tech rebuild / Overseer / OL speed /
+        # Hydra Den) restored after preference selection via
+        # ``_preserve_urgent_yaml_macro``.
         if macro_gap is not None and macro_gap.kind == "SUPPLY":
             new_macro = macro_cmd
         elif (
@@ -423,11 +583,44 @@ def apply_economy_intent(
                 else:
                     new_macro = None
             else:
-                new_macro = Command(
-                    command_type=CommandType.TRAIN,
-                    unit_type_id=unit,
-                    count=1,
-                )
+                # Dump larva this frame (compose deficit), leaving tech reserve.
+                from src.teacher.composition import compose_deficit
+                from src.teacher.economy_planner import minerals_for_army_spend
+
+                unit_name = str(pipe.army_unit or "ZERGLING").upper()
+                deficit = int(compose_deficit(world, unit_name))
+                spendable = int(minerals_for_army_spend(world, primary))
+                if unit_name == "ZERGLING":
+                    # Deficit is ling count; each larva is 50 minerals → 2 lings.
+                    max_by_min = max(0, (spendable // 50) * 2)
+                    if max_by_min <= 0 or deficit <= 0:
+                        deficit = 0
+                    else:
+                        deficit = max(1, min(deficit, max_by_min))
+                elif unit_name == "ROACH":
+                    max_by_min = spendable // 75
+                    max_by_gas = int(world.vespene or 0) // 25
+                    cap = min(max_by_min, max_by_gas)
+                    if cap <= 0 or deficit <= 0:
+                        deficit = 0
+                    else:
+                        deficit = max(1, min(deficit, cap))
+                elif unit_name == "HYDRALISK":
+                    max_by_min = spendable // 100
+                    max_by_gas = int(world.vespene or 0) // 50
+                    cap = min(max_by_min, max_by_gas)
+                    if cap <= 0 or deficit <= 0:
+                        deficit = 0
+                    else:
+                        deficit = max(1, min(deficit, cap))
+                if deficit <= 0:
+                    new_macro = None
+                else:
+                    new_macro = Command(
+                        command_type=CommandType.TRAIN,
+                        unit_type_id=unit,
+                        count=int(deficit),
+                    )
     elif pref == MacroPreference.NONE and primary_kind in (
         "EXPAND",
         "SATURATE",
@@ -442,9 +635,29 @@ def apply_economy_intent(
             new_macro = None
 
     # Planner dual-gas request (minerals > 500): actually BUILD it.
+    # 1→2 geyser unlock (G14) may override ARMY / RESEARCH. Extra geysers
+    # (3+) never steal ARMY, and never steal PRIMARY research while larva
+    # can dump a stranded bank (E7).
+    from src.teacher.economy_planner import can_spend_larva_on_army
+
+    total_ext = int(world.total("EXTRACTOR") or 0)
+    dual_gas_unlock = total_ext < 2
+    block_extra_gas = (
+        not dual_gas_unlock
+        and (
+            pref == MacroPreference.ARMY
+            or (
+                pref == MacroPreference.PRIMARY
+                and can_spend_larva_on_army(world)
+                and int(world.minerals or 0) >= 800
+            )
+        )
+    )
     if (
         bool(intent.want_extractor)
-        and int(world.total("EXTRACTOR") or 0) < max_ext
+        and pref not in (MacroPreference.EXPAND_BANK, MacroPreference.DRONE)
+        and not block_extra_gas
+        and total_ext < max_ext
         and int(world.minerals or 0) >= 75
         and primary_kind not in ("EXPAND", "SATURATE")
     ):
@@ -453,6 +666,11 @@ def apply_economy_intent(
             unit_type_id=UnitTypeId.EXTRACTOR,
             target_pos=_own_point(world),
         )
+
+    # L43/L44: detection + Hydra AA beat army / Glial / dual-gas for one frame.
+    new_macro = _preserve_urgent_yaml_macro(
+        world, macro_gap, macro_cmd, new_macro
+    )
 
     # Final cap: never emit a second+ extractor on single-gas strategies.
     if (

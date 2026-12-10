@@ -48,12 +48,12 @@ def test_ling_rush_dual_gas_opens_at_100_lings():
         minerals=200,
         vespene=50,
         larva=3,
-        supply_left=10,
+        supply_left=40,
         unit_counts={
             "DRONE": 16,
             "ZERGLING": 100,
             "QUEEN": 1,
-            "OVERLORD": 5,
+            "OVERLORD": 8,
         },
         structure_counts={
             "HATCHERY": 1,

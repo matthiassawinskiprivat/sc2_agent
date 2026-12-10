@@ -9,7 +9,13 @@ from sc2.position import Point2
 from src.agent.commands import Command, CommandType
 from src.runtime.stub_combat_controller import (
     StubCombatController,
+    _FORCE_FORWARD_ARRIVAL_RADIUS,
+    _FORCE_FORWARD_FORM_UP_RADIUS,
+    _FORCE_FORWARD_STAGING_DIST,
+    _MIN_WORKER_COMMIT_COUNT,
     force_forward_dive_floor,
+    force_forward_full_worker_commit,
+    force_forward_staging_point,
     select_objective_focus,
     select_worker_harass_focus,
 )
@@ -133,11 +139,16 @@ def test_worker_harass_prefers_main_not_outer_natural():
 def test_force_forward_marches_past_natural_to_main():
     home = Point2((10.0, 10.0))
     main = Point2((100.0, 100.0))
-    # Pack still outside the main — must plain-move to main, not fight natural.
-    # Zealot far from the pack so dive-abort does not trigger.
-    lings = [_ling(tag=i, x=55.0 + (i % 3), y=55.0 + (i % 2)) for i in range(1, 9)]
+    # Pack already formed up at the enemy-front staging pad — must plain-move
+    # into the main, not fight the natural screen.
+    staging = force_forward_staging_point(main, home)
+    lings = [
+        _ling(tag=i, x=float(staging.x) + (i % 3) - 1, y=float(staging.y) + (i % 2))
+        for i in range(1, 9)
+    ]
     natural_nexus = _unit(tag=90, type_id=UnitTypeId.NEXUS, x=80.0, y=50.0)
-    zealot = _unit(tag=91, type_id=UnitTypeId.ZEALOT, x=100.0, y=100.0)
+    # Zealot deep in main — not on the staging pack (abort would otherwise fire).
+    zealot = _unit(tag=91, type_id=UnitTypeId.ZEALOT, x=110.0, y=110.0)
 
     bot = _bot(lings, [natural_nexus, zealot], home=home, enemy_start=main)
     ctrl = StubCombatController()
@@ -172,6 +183,8 @@ def test_force_forward_attacks_main_workers_once_inside():
         enemy_start=main,
     )
     ctrl = StubCombatController()
+    ctrl._fight_committed = True  # mid-dive on the mineral line (past L32 form-up)
+    ctrl._worker_full_commit = True  # L1 latched full SCV/drone commit
     ctrl.apply(
         bot,
         Command(
@@ -207,6 +220,7 @@ def test_force_forward_kills_enemy_lings_before_drones():
     ]
     bot = _bot(own, enemy_lings + drones, home=home, enemy_start=main)
     ctrl = StubCombatController()
+    ctrl._fight_committed = True
     ctrl.apply(
         bot,
         Command(
@@ -259,6 +273,7 @@ def test_force_forward_kills_marines_before_scvs():
     ]
     bot = _bot(own, marines + scvs, home=home, enemy_start=main)
     ctrl = StubCombatController()
+    ctrl._fight_committed = True
     ctrl.apply(
         bot,
         Command(
@@ -281,10 +296,89 @@ def test_force_forward_kills_marines_before_scvs():
     assert attacked_scv == 0, "must not peel onto SCVs while Marines live"
 
 
-def test_force_forward_holds_until_six_lings():
-    """L32: fewer than 6 divers → form up at home, do not trickle onto SCVs."""
+def test_force_forward_spreads_lings_across_workers():
+    """L2: do not deathball every Ling onto one SCV."""
     home = Point2((10.0, 10.0))
     main = Point2((100.0, 100.0))
+    lings = [_ling(tag=i, x=98.0 + 0.3 * i, y=99.0) for i in range(1, 10)]
+    scvs = [
+        _unit(
+            tag=60 + i,
+            type_id=UnitTypeId.SCV,
+            x=102.0 + 2.0 * i,
+            y=100.0,
+            worker=True,
+        )
+        for i in range(3)
+    ]
+    bot = _bot(lings, scvs, home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl._fight_committed = True
+    ctrl._worker_full_commit = True
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=True,
+            force_forward=True,
+        ),
+    )
+    hit: dict[int, int] = {}
+    for u in lings:
+        assert u.attack.called
+        tgt = u.attack.call_args[0][0]
+        assert tgt in scvs
+        hit[int(tgt.tag)] = hit.get(int(tgt.tag), 0) + 1
+    assert len(hit) >= 2, "must spread across multiple SCVs"
+    assert max(hit.values()) <= 5, "no single SCV should soak the whole pack"
+
+
+def test_force_forward_spreads_lings_across_marines():
+    """L31: split across Marines — never all Lings on one while peers free."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    own = [_ling(tag=i, x=98.0 + 0.2 * i, y=99.0) for i in range(1, 13)]
+    marines = []
+    for i in range(3):
+        m = _unit(
+            tag=30 + i,
+            type_id=UnitTypeId.MARINE,
+            x=101.0 + 2.5 * i,
+            y=100.0,
+        )
+        m.ground_dps = 9.8
+        m.ground_range = 5.0
+        m.health = 45.0
+        m.health_max = 45.0
+        marines.append(m)
+    bot = _bot(own, marines, home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl._fight_committed = True
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    hit: dict[int, int] = {}
+    for u in own:
+        assert u.attack.called
+        tgt = u.attack.call_args[0][0]
+        assert tgt in marines
+        hit[int(tgt.tag)] = hit.get(int(tgt.tag), 0) + 1
+    assert len(hit) >= 2, "must split across Marines"
+    assert max(hit.values()) < len(own), "must not pile every Ling on one Marine"
+
+
+def test_force_forward_holds_until_six_lings():
+    """L32: fewer than 6 divers → form up at enemy front, do not trickle onto SCVs."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
     lings = [_ling(tag=i, x=40.0 + i, y=40.0) for i in range(1, 3)]
     scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
     bot = _bot(lings, [scv], home=home, enemy_start=main)
@@ -302,9 +396,328 @@ def test_force_forward_holds_until_six_lings():
         assert u.move.called, "must form up, not dive with 2"
         assert not u.attack.called
         dest = u.move.call_args[0][0]
-        # Own ramp / home — not the enemy main.
-        assert float(dest.distance_to(main)) > 50.0
+        # Enemy-front staging — not the mineral line, not own ramp.
+        assert float(dest.distance_to(staging)) < 1.0
+        assert float(dest.distance_to(main)) >= _FORCE_FORWARD_STAGING_DIST - 1.0
+        assert float(dest.distance_to(home)) > 40.0
     assert ctrl._holding_for_wave is True
+
+
+def test_force_forward_does_not_trickle_two_after_stale_commit():
+    """L32: stale `_fight_committed` must not let 2 mid-map Lings keep diving."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
+    # Leftover tip after a wiped dive — mid-map, not on the mineral line.
+    lings = [_ling(tag=i, x=55.0 + i, y=55.0) for i in range(1, 3)]
+    scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
+    bot = _bot(lings, [scv], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl._fight_committed = True
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    assert ctrl._fight_committed is False
+    assert ctrl._holding_for_wave is True
+    for u in lings:
+        assert u.move.called, "must re-form, not trickle with stale commit"
+        assert not u.attack.called
+        dest = u.move.call_args[0][0]
+        assert float(dest.distance_to(staging)) < 1.0
+
+
+def test_force_forward_continues_mid_fight_on_objective_below_floor():
+    """L32/L1: latched *full* commit may finish on the mineral line below 12."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    lings = [_ling(tag=i, x=101.0 + (i % 2), y=100.0) for i in range(1, 5)]
+    scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
+    bot = _bot(lings, [scv], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl._fight_committed = True
+    ctrl._worker_full_commit = True
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    assert ctrl._fight_committed is True
+    assert ctrl._worker_full_commit is True
+    assert any(u.attack.called or u.move.called for u in lings)
+
+
+def test_force_forward_small_pack_on_objective_reforms_not_trickles():
+    """L48: ≤6 leftovers on the mineral line without a full-commit latch re-form."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
+    lings = [_ling(tag=i, x=101.0 + (i % 2), y=100.0) for i in range(1, 5)]
+    scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
+    bot = _bot(lings, [scv], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl._fight_committed = True
+    ctrl._worker_full_commit = False
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    assert ctrl._fight_committed is False
+    assert ctrl._holding_for_wave is True
+    for u in lings:
+        assert u.move.called
+        assert not u.attack.called
+        dest = u.move.call_args[0][0]
+        assert float(dest.distance_to(staging)) < 1.0
+
+
+def test_expo_watch_clears_force_forward_commit():
+    """L32: tip/rest peel must drop force_forward commit so tip-2 cannot inherit it."""
+    home = Point2((10.0, 10.0))
+    expo = Point2((80.0, 50.0))
+    enemy_main = Point2((100.0, 100.0))
+    lings = [_ling(tag=i, x=70.0 + i, y=90.0) for i in range(1, 9)]
+    bot = _bot(lings, [], home=home, enemy_start=enemy_main)
+    ctrl = StubCombatController()
+    ctrl._fight_committed = True
+    ctrl._holding_for_wave = True
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.DEFEND,
+            target_pos=expo,
+            engage_army=False,
+            detachment_size=2,
+            hold_pos=Point2((55.0, 95.0)),
+            rest_forward=True,
+        ),
+    )
+    assert ctrl._fight_committed is False
+    assert ctrl._holding_for_wave is False
+
+
+def test_force_forward_forms_up_at_enemy_front():
+    """L32: even with ≥6 lings at home, rally to enemy-front staging first."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
+    lings = [_ling(tag=i, x=12.0 + i, y=12.0) for i in range(1, 9)]
+    scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
+    bot = _bot(lings, [scv], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    for u in lings:
+        assert u.move.called
+        assert not u.attack.called
+        dest = u.move.call_args[0][0]
+        assert float(dest.distance_to(staging)) < 1.0
+    assert ctrl._holding_for_wave is True
+    assert ctrl._fight_committed is False
+
+
+def test_force_forward_dives_once_six_at_staging():
+    """L32/L48: ≥6 at the pad opens a short poke toward the main (not full commit)."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
+    lings = [
+        _ling(tag=i, x=float(staging.x) + (i % 3) - 1, y=float(staging.y))
+        for i in range(1, 7)
+    ]
+    for u in lings:
+        assert float(u.position.distance_to(staging)) <= _FORCE_FORWARD_FORM_UP_RADIUS
+    scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
+    bot = _bot(lings, [scv], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    assert ctrl._fight_committed is True
+    assert ctrl._worker_full_commit is False
+    assert force_forward_full_worker_commit(len(lings)) is False
+    for u in lings:
+        assert u.move.called or u.attack.called
+        if u.move.called and not u.attack.called:
+            dest = u.move.call_args[0][0]
+            assert float(dest.distance_to(main)) < 1.0
+
+
+def test_force_forward_full_commit_at_twelve():
+    """L1: ≥12 at staging latches a full mineral-line SCV commit."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
+    lings = [
+        _ling(tag=i, x=float(staging.x) + (i % 3) - 1, y=float(staging.y) + (i % 2))
+        for i in range(1, _MIN_WORKER_COMMIT_COUNT + 1)
+    ]
+    scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
+    bot = _bot(lings, [scv], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    assert ctrl._worker_full_commit is True
+    assert ctrl._fight_committed is True
+    assert ctrl._short_harass_retreating is False
+
+
+def test_force_forward_short_poke_then_fallback_below_twelve():
+    """L48: contact with SCVs below 12 → attack once, then fall back to staging."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
+    lings = [_ling(tag=i, x=101.0 + (i % 2), y=100.0) for i in range(1, 7)]
+    scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
+    bot = _bot(lings, [scv], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl._fight_committed = True
+    ctrl._worker_full_commit = False
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    assert any(u.attack.called for u in lings)
+    assert ctrl._short_harass_retreating is True
+    assert ctrl._fight_committed is False
+    # Next tick: yank back to the pad.
+    for u in lings:
+        u.attack.reset_mock()
+        u.move.reset_mock()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    for u in lings:
+        assert u.move.called
+        assert not u.attack.called
+        dest = u.move.call_args[0][0]
+        assert float(dest.distance_to(staging)) < 1.0
+
+
+def test_force_forward_waits_for_more_after_short_poke():
+    """L48: after a short poke, hold the pad until reinforcements arrive."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
+    lings = [
+        _ling(tag=i, x=float(staging.x) + (i % 3) - 1, y=float(staging.y))
+        for i in range(1, 7)
+    ]
+    scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
+    bot = _bot(lings, [scv], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    # Simulate completed short poke → reformed at pad, waiting for more.
+    ctrl._short_harass_poke_size = 6
+    ctrl._short_harass_retreating = False
+    ctrl._fight_committed = False
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    assert ctrl._holding_for_wave is True
+    assert ctrl._fight_committed is False
+    for u in lings:
+        assert u.move.called
+        assert not u.attack.called
+        dest = u.move.call_args[0][0]
+        assert float(dest.distance_to(staging)) < 1.0
+
+
+def test_force_forward_holds_when_lings_strung_past_staging():
+    """L32: map-total ≥6 strung past the pad must NOT open the dive."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
+    # Two on the pad, four already deeper toward the main — old "past staging"
+    # count would have opened the dive with a string, not a clump.
+    pad = [
+        _ling(tag=1, x=float(staging.x), y=float(staging.y)),
+        _ling(tag=2, x=float(staging.x) + 1.0, y=float(staging.y)),
+    ]
+    toward_main = [
+        _ling(
+            tag=10 + i,
+            x=float(main.x) - 8.0 - i,
+            y=float(main.y) - 8.0 - i,
+        )
+        for i in range(4)
+    ]
+    # pad(2) + toward_main(4) = 6 ready, only 2 in the form-up clump.
+    lings = pad + toward_main
+    assert sum(
+        1
+        for u in lings
+        if float(u.position.distance_to(staging)) <= _FORCE_FORWARD_FORM_UP_RADIUS
+    ) == 2
+    scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
+    bot = _bot(lings, [scv], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    assert ctrl._fight_committed is False
+    assert ctrl._holding_for_wave is True
+    for u in lings:
+        assert u.move.called
+        assert not u.attack.called
+        dest = u.move.call_args[0][0]
+        assert float(dest.distance_to(staging)) < 1.0
 
 
 def test_force_forward_floor_scales_with_enemy_combat():
@@ -317,13 +730,192 @@ def test_force_forward_floor_scales_with_enemy_combat():
     assert force_forward_dive_floor([]) == 6
 
 
+def test_force_forward_opens_on_arrival_ring_without_tight_clump():
+    """
+    L32 Magannatha: ≥6 within arrival radius (16) of the pad must open even
+    when the tight 7-radius clump never forms — never forever-move(staging).
+    """
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
+    # Spread just outside the tight clump but inside the arrival ring.
+    offset = float(_FORCE_FORWARD_FORM_UP_RADIUS) + 3.0
+    assert offset <= float(_FORCE_FORWARD_ARRIVAL_RADIUS)
+    lings = [
+        _ling(
+            tag=i,
+            x=float(staging.x) + offset * ((-1) ** i),
+            y=float(staging.y) + offset * 0.4 * (i - 3),
+        )
+        for i in range(1, 7)
+    ]
+    tight = [
+        u
+        for u in lings
+        if float(u.position.distance_to(staging)) <= float(_FORCE_FORWARD_FORM_UP_RADIUS)
+    ]
+    arrived = [
+        u
+        for u in lings
+        if float(u.position.distance_to(staging))
+        <= float(_FORCE_FORWARD_ARRIVAL_RADIUS)
+    ]
+    assert len(tight) < 6
+    assert len(arrived) >= 6
+    bot = _bot(lings, [], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    assert ctrl._holding_for_wave is False
+    assert ctrl._fight_committed is True
+    # Pack leaves form-up — not everyone stuck on move(staging).
+    staging_only = 0
+    for u in lings:
+        if u.move.called and not u.attack.called:
+            dest = u.move.call_args[0][0]
+            if float(Point2((dest.x, dest.y)).distance_to(staging)) < 1.0:
+                staging_only += 1
+    assert staging_only < len(lings)
+
+
+def test_force_forward_opens_under_fire_without_tight_clump():
+    """
+    L32 under-fire: dive-sized pack shot by a Marine below the ramp must open,
+    not soft-lock ``move(staging)`` while never forming a tight clump (Torches).
+    """
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
+    # Two on the pad, six still marching in — gathered < floor, pack ≥ floor.
+    lings = [
+        _ling(tag=1, x=float(staging.x), y=float(staging.y)),
+        _ling(tag=2, x=float(staging.x) + 1.0, y=float(staging.y)),
+        _ling(tag=3, x=float(staging.x) - 12.0, y=float(staging.y) - 12.0),
+        _ling(tag=4, x=float(staging.x) - 14.0, y=float(staging.y) - 14.0),
+        _ling(tag=5, x=float(staging.x) - 16.0, y=float(staging.y) - 16.0),
+        _ling(tag=6, x=float(staging.x) - 18.0, y=float(staging.y) - 18.0),
+        _ling(tag=7, x=float(staging.x) - 20.0, y=float(staging.y) - 20.0),
+        _ling(tag=8, x=float(staging.x) - 22.0, y=float(staging.y) - 22.0),
+    ]
+    gathered = [
+        u
+        for u in lings
+        if float(u.position.distance_to(staging)) <= _FORCE_FORWARD_FORM_UP_RADIUS
+    ]
+    assert len(gathered) < 6, "fixture must not already be a tight clump"
+    # Marine shooting the tip on the pad.
+    marine = _unit(
+        tag=90,
+        type_id=UnitTypeId.MARINE,
+        x=float(staging.x) + 2.0,
+        y=float(staging.y),
+    )
+    marine.ground_range = 5.0
+    marine.ground_dps = 9.8
+    bot = _bot(lings, [marine], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    assert ctrl._fight_committed is True
+    assert ctrl._holding_for_wave is False
+    # Must engage / march on main — not everyone stuck on move(staging).
+    staging_only = 0
+    acting = 0
+    for u in lings:
+        if u.attack.called:
+            acting += 1
+            continue
+        if u.move.called:
+            dest = u.move.call_args[0][0]
+            if float(Point2((dest.x, dest.y)).distance_to(staging)) < 1.0:
+                staging_only += 1
+            else:
+                acting += 1
+    assert acting >= 4
+    assert staging_only < len(lings)
+
+
+def test_force_forward_returns_fire_while_forming_under_marine():
+    """L32: below dive floor but already in Marine range → return fire, not move-lock."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
+    # Only 4 lings — still forming; Marine has two of them in range.
+    lings = [
+        _ling(tag=1, x=float(staging.x), y=float(staging.y)),
+        _ling(tag=2, x=float(staging.x) + 1.0, y=float(staging.y)),
+        _ling(tag=3, x=float(staging.x) - 8.0, y=float(staging.y) - 8.0),
+        _ling(tag=4, x=float(staging.x) - 10.0, y=float(staging.y) - 10.0),
+    ]
+    marine = _unit(
+        tag=90,
+        type_id=UnitTypeId.MARINE,
+        x=float(staging.x) + 2.0,
+        y=float(staging.y),
+    )
+    marine.ground_range = 5.0
+    marine.ground_dps = 9.8
+    bot = _bot(lings, [marine], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    assert ctrl._fight_committed is False
+    assert ctrl._holding_for_wave is True
+    assert lings[0].attack.called or lings[1].attack.called
+    # Far lings still rally to staging.
+    assert lings[3].move.called
+    dest = lings[3].move.call_args[0][0]
+    assert float(Point2((dest.x, dest.y)).distance_to(staging)) < 1.0
+
+
+def test_force_forward_staging_clear_of_short_marine_reach():
+    """Staging pad sits far enough from main that ramp bio is not automatic."""
+    home = Point2((10.0, 10.0))
+    main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
+    assert float(staging.distance_to(main)) >= _FORCE_FORWARD_STAGING_DIST - 0.1
+    # Marine at mid-ramp (~12 from main) must not cover the staging pad.
+    ramp_mid = main.towards(home, 12.0)
+    assert float(staging.distance_to(ramp_mid)) > 5.0 + 1.0
+
+
 def test_force_forward_includes_banelings_in_dive():
     """Banelings join force_forward — do not park them while 2 lings trickle."""
     home = Point2((10.0, 10.0))
     main = Point2((100.0, 100.0))
-    lings = [_ling(tag=i, x=55.0 + i, y=55.0) for i in range(1, 3)]
+    staging = force_forward_staging_point(main, home)
+    lings = [
+        _ling(tag=i, x=float(staging.x) + i, y=float(staging.y))
+        for i in range(1, 3)
+    ]
     banes = [
-        _unit(tag=20 + i, type_id=UnitTypeId.BANELING, x=56.0 + i, y=56.0)
+        _unit(
+            tag=20 + i,
+            type_id=UnitTypeId.BANELING,
+            x=float(staging.x) + (i % 3),
+            y=float(staging.y) + 1.0,
+        )
         for i in range(6)
     ]
     scv = _unit(tag=92, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
@@ -355,6 +947,7 @@ def test_force_forward_avoids_zealot_does_not_hard_fight():
     probe = _unit(tag=92, type_id=UnitTypeId.PROBE, x=101.0, y=100.0, worker=True)
     bot = _bot(lings, [zealot, probe], home=home, enemy_start=main)
     ctrl = StubCombatController()
+    ctrl._fight_committed = True
     ctrl.apply(
         bot,
         Command(
@@ -371,14 +964,24 @@ def test_force_forward_avoids_zealot_does_not_hard_fight():
 
 
 def test_force_forward_early_arrival_attacks_while_pack_still_approaching():
-    """Per-unit dive: first lings among drones attack; stragglers keep moving."""
+    """Per-unit dive: first lings among drones attack; stragglers keep moving.
+
+    Wave already committed (L32 form-up done) so losses/stragglers do not yank
+    early arrivals back to the pad.
+    """
     home = Point2((10.0, 10.0))
     main = Point2((100.0, 100.0))
+    staging = force_forward_staging_point(main, home)
     arrived = [_ling(tag=i, x=102.0, y=100.0) for i in range(1, 4)]
-    stragglers = [_ling(tag=i, x=55.0 + i, y=55.0) for i in range(4, 9)]
+    at_pad = [
+        _ling(tag=i, x=float(staging.x) + (i % 2), y=float(staging.y))
+        for i in range(4, 7)
+    ]
+    stragglers = [_ling(tag=i, x=55.0 + i, y=55.0) for i in range(7, 9)]
     probe = _unit(tag=92, type_id=UnitTypeId.PROBE, x=103.0, y=100.0, worker=True)
-    bot = _bot(arrived + stragglers, [probe], home=home, enemy_start=main)
+    bot = _bot(arrived + at_pad + stragglers, [probe], home=home, enemy_start=main)
     ctrl = StubCombatController()
+    ctrl._fight_committed = True
     ctrl.apply(
         bot,
         Command(
@@ -405,6 +1008,7 @@ def test_force_forward_aborts_when_zealot_on_pack():
     probe = _unit(tag=92, type_id=UnitTypeId.PROBE, x=104.0, y=100.0, worker=True)
     bot = _bot(lings, [zealot, probe], home=home, enemy_start=main)
     ctrl = StubCombatController()
+    ctrl._fight_committed = True
     ctrl.apply(
         bot,
         Command(
@@ -438,6 +1042,7 @@ def test_fe_flood_fights_defenders_not_only_townhall():
 
     bot = _bot(lings, [nexus, zealot, marine], home=home, enemy_start=enemy_start)
     ctrl = StubCombatController()
+    ctrl._fight_committed = True
     ctrl.apply(
         bot,
         Command(
@@ -472,6 +1077,7 @@ def test_fe_flood_razes_empty_natural_when_no_army():
     nexus = _unit(tag=90, type_id=UnitTypeId.NEXUS, x=80.0, y=50.0)
     bot = _bot(lings, [nexus], home=home, enemy_start=enemy_start)
     ctrl = StubCombatController()
+    ctrl._fight_committed = True
     ctrl.apply(
         bot,
         Command(
@@ -497,6 +1103,7 @@ def test_fe_flood_continues_to_main_buildings_after_natural_wiped():
     main_cc = _unit(tag=90, type_id=UnitTypeId.COMMANDCENTER, x=100.0, y=100.0)
     bot = _bot(lings, [main_cc], home=home, enemy_start=enemy_start)
     ctrl = StubCombatController()
+    ctrl._fight_committed = True
     ctrl.apply(
         bot,
         Command(

@@ -230,6 +230,19 @@ def test_dive_clear_ignores_soft_main_garrison_blocks_leaving_ball():
     assert runby_worker_dive_clear(rest, main, leaving) is False
 
 
+def test_dive_clear_allows_army_already_behind_rest_toward_home():
+    """L17: leaving wave brushing / past the rest park must not block the dive."""
+    from src.teacher.runby_geometry import runby_worker_dive_clear
+
+    rest = Point2((70.0, 90.0))
+    main = Point2((100.0, 100.0))
+    home = Point2((10.0, 10.0))
+    behind = rest.towards(home, 8.0)
+    assert runby_worker_dive_clear(
+        rest, main, [SimpleNamespace(position=behind)]
+    ) is True
+
+
 def test_dive_clear_blocks_hard_anti_ling_in_main():
     """L13: Adept/Zealot on the mineral line blocks rest worker dive."""
     from sc2.ids.unit_typeid import UnitTypeId

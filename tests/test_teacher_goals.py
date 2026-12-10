@@ -170,7 +170,7 @@ def test_ling_rush_yaml_loads():
     assert not any(
         g.unit == "DRONE" for g in strategies["roach_transition"].goals
     )
-    assert any(g.unit == "DRONE" and g.count == 19 for g in strategies["bane_transition"].goals)
+    assert any(g.unit == "DRONE" and g.count == 20 for g in strategies["bane_transition"].goals)
     assert any(
         g.type.name == "EXPAND_MAP" for g in strategies["roach_transition"].goals
     )
@@ -198,6 +198,7 @@ def test_compose_picks_baneling_vs_marines():
         unit_counts={"ZERGLING": 20, "DRONE": 19},
         structure_counts={"SPAWNINGPOOL": 1, "BANELINGNEST": 1, "HATCHERY": 1},
         enemy_army_counts={"MARINE": 8, "MARAUDER": 2},
+        upgrades={"CENTRIFICALHOOKS"},  # L40: morph free after Hooks
     )
     goals = [
         Goal(

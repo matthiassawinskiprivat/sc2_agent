@@ -610,6 +610,59 @@ def test_baneling_prefers_marine_over_building():
     assert picked is marine
 
 
+def test_baneling_prefers_hellion_then_scv_over_cc():
+    """L47: Hellion/Hellbat before SCV; both before the townhall."""
+    bane = MagicMock()
+    bane.position = Point2((50.0, 50.0))
+    bane.type_id = UnitTypeId.BANELING
+    hellion = _enemy(tag=1, type_id=UnitTypeId.HELLION, x=60.0, y=50.0)
+    hellbat = _enemy(tag=2, type_id=UnitTypeId.HELLIONTANK, x=62.0, y=50.0)
+    scv = _enemy(tag=3, type_id=UnitTypeId.SCV, x=54.0, y=50.0)
+    scv.is_worker = True
+    cc = _enemy(
+        tag=4,
+        type_id=UnitTypeId.COMMANDCENTER,
+        x=52.0,
+        y=50.0,
+        health=1500.0,
+        structure=True,
+        ground_range=0.0,
+        ground_dps=0.0,
+    )
+    picked = prefer_baneling_target(
+        [cc, scv, hellion, hellbat], bane, fallback=cc
+    )
+    assert picked in (hellion, hellbat)
+    picked_workers = prefer_baneling_target([cc, scv], bane, fallback=cc)
+    assert picked_workers is scv
+
+
+def test_baneling_local_acquire_hits_scv():
+    """L47: Baneling bump-acquire must include SCVs (not skip as workers)."""
+    bane = MagicMock()
+    bane.tag = 1
+    bane.position = Point2((50.0, 50.0))
+    bane.type_id = UnitTypeId.BANELING
+    bane.ground_range = 0.25
+    bane.distance_to = lambda other, _p=Point2((50.0, 50.0)): _p.distance_to(
+        other if isinstance(other, Point2) else other.position
+    )
+    scv = _enemy(tag=3, type_id=UnitTypeId.SCV, x=51.0, y=50.0, health=45.0)
+    scv.is_worker = True
+    cc = _enemy(
+        tag=4,
+        type_id=UnitTypeId.COMMANDCENTER,
+        x=52.0,
+        y=50.0,
+        health=1500.0,
+        structure=True,
+        ground_range=0.0,
+        ground_dps=0.0,
+    )
+    local = select_local_acquire_target(bane, [scv, cc], assigned=cc)
+    assert local is scv
+
+
 def test_speed_lings_prefer_workers_over_zealots():
     """Timing rush: run by Zealots and kill the mineral line."""
     pack = [_ling(tag=i, x=50.0 + 0.2 * i, y=50.0) for i in range(1, 9)]

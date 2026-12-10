@@ -269,6 +269,91 @@ def test_roach_transition_glial_beats_army_when_lair_ready():
     assert sel.macro.upgrade == "GLIALRECONSTITUTION"
 
 
+def test_roach_transition_glial_beats_unconditional_overlord_speed():
+    """Hatch-side OL speed must not steal the warren Glial macro slot."""
+    from src.teacher.priority import select_gaps
+
+    switcher = make_switcher("roach_transition")
+    world = WorldState(
+        minerals=200,
+        vespene=150,
+        larva=2,
+        supply_left=20,
+        unit_counts={"DRONE": 35, "QUEEN": 2, "ROACH": 20},
+        structure_counts={
+            "HATCHERY": 2,
+            "LAIR": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 2,
+            "ROACHWARREN": 1,
+        },
+        townhall_count=2,
+    )
+    gaps = gaps_from_strategy(world, switcher.strategies["roach_transition"].goals)
+    research = [g for g in gaps if g.kind == "RESEARCH"]
+    assert research
+    assert research[0].upgrade == "GLIALRECONSTITUTION"
+    sel = select_gaps(gaps)
+    assert sel.macro is not None
+    assert sel.macro.upgrade == "GLIALRECONSTITUTION"
+
+
+def test_overlord_speed_does_not_steal_army_without_cloak_or_tanks():
+    """Unconditional OL speed yields to ARMY Roaches when cloak/tanks are off."""
+    from src.agent.commands import Command, CommandType
+    from src.teacher.economy_planner import EconomyIntent, MacroPreference
+    from src.teacher.goals import Gap
+    from src.teacher.kernel import apply_economy_intent
+    from src.teacher.milestones import ROACH_CONTAIN_PIPELINE
+    from sc2.ids.upgrade_id import UpgradeId
+
+    world = WorldState(
+        minerals=400,
+        vespene=200,
+        larva=10,
+        supply_left=40,
+        unit_counts={"DRONE": 66, "ROACH": 20},
+        structure_counts={
+            "HATCHERY": 2,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 6,
+            "ROACHWARREN": 1,
+            "LAIR": 1,
+        },
+        townhall_count=3,
+        upgrades={"GLIALRECONSTITUTION", "BURROW", "TUNNELINGCLAWS"},
+        own_start=(10.0, 10.0),
+    )
+    ol_gap = Gap(
+        goal_id="overlord_speed",
+        kind="RESEARCH",
+        unit=None,
+        deficit=1,
+        priority=13,
+        reason="research OVERLORDSPEED",
+        upgrade="OVERLORDSPEED",
+    )
+    ol_cmd = Command(
+        command_type=CommandType.RESEARCH,
+        upgrade_id=UpgradeId.OVERLORDSPEED,
+    )
+    intent = EconomyIntent(
+        gas_workers=12,
+        drone_cap=66,
+        army_floor=20,
+        macro_preference=MacroPreference.ARMY,
+        want_extractor=False,
+        primary_id=None,
+        lookahead_id=None,
+    )
+    macro, _ = apply_economy_intent(
+        world, ROACH_CONTAIN_PIPELINE, intent, ol_cmd, [], ol_gap
+    )
+    assert macro is not None
+    assert macro.command_type == CommandType.TRAIN
+    assert macro.unit_type_id.name == "ROACH"
+
+
 def test_roach_transition_planner_prefers_upgrade_then_roaches_on_slack():
     """Affordable Glial is primary; waiting on Burrow spends larva on Roaches."""
     from src.teacher.economy_planner import MacroPreference, plan_economy
@@ -316,6 +401,49 @@ def test_roach_transition_planner_prefers_upgrade_then_roaches_on_slack():
     assert waiting.macro_preference == MacroPreference.ARMY
 
 
+def test_roach_transition_researching_upgrade_spends_roaches_not_next_upgrade():
+    """Glial pending + Burrow affordable → stay on Glial, train Roaches (not PRIMARY Burrow).
+
+    Busy warren used to make the next RESEARCH AFFORDABLE→PRIMARY every frame,
+    research() failed silently, and minerals/gas piled up with no larva spend.
+    """
+    from src.teacher.economy_planner import (
+        MacroPreference,
+        MilestoneStatus,
+        milestone_status,
+        plan_economy,
+    )
+    from src.teacher.milestones import ROACH_TRANSITION_PIPELINE
+
+    base = dict(
+        larva=4,
+        supply_left=30,
+        unit_counts={"DRONE": 38, "QUEEN": 2, "ROACH": 22},
+        structure_counts={
+            "HATCHERY": 2,
+            "LAIR": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 2,
+            "ROACHWARREN": 1,
+        },
+        townhall_count=2,
+        # Can afford Burrow/Claws bank — must not become PRIMARY while Glial researches.
+        minerals=1000,
+        vespene=400,
+        upgrades=set(),
+        pending_upgrades={"GLIALRECONSTITUTION"},
+    )
+    world = WorldState(**base)
+    glial = next(m for m in ROACH_TRANSITION_PIPELINE.milestones if m.id == "glial")
+    assert milestone_status(world, glial) == MilestoneStatus.PENDING
+
+    intent = plan_economy(
+        world, ROACH_TRANSITION_PIPELINE, army_tech_ready=True
+    )
+    assert intent.primary_id == "glial"
+    assert intent.macro_preference == MacroPreference.ARMY
+
+
 def test_roach_transition_planner_interleaves_army_below_floor():
     """Saturated 2-base + warren → ARMY on odd interleave ticks before 20."""
     from src.teacher.economy_planner import MacroPreference
@@ -350,9 +478,15 @@ def test_roach_transition_planner_interleaves_army_below_floor():
     assert result.macro.unit_type_id.name == "ROACH"
 
 
-def test_roach_attack_opens_at_twenty_roaches():
+def test_roach_attack_opens_after_upgrade_suite_and_twenty_roaches():
+    """L19: Glial + Burrow + Claws + ≥20 Roaches opens the full-army push."""
     switcher = make_switcher("roach_transition")
     kernel = TeacherKernel(switcher=switcher)
+    suite = {
+        "GLIALRECONSTITUTION",
+        "BURROW",
+        "TUNNELINGCLAWS",
+    }
     base = dict(
         minerals=400,
         vespene=200,
@@ -369,7 +503,7 @@ def test_roach_attack_opens_at_twenty_roaches():
         game_loop=8000,
         own_start=(10.0, 10.0),
         enemy_start=(100.0, 100.0),
-        upgrades={"GLIALRECONSTITUTION"},
+        upgrades=suite,
         pending_upgrades=set(),
     )
 
@@ -377,6 +511,17 @@ def test_roach_attack_opens_at_twenty_roaches():
         WorldState(**base, unit_counts={"DRONE": 35, "QUEEN": 2, "ROACH": 19})
     )
     assert all(c.command_type != CommandType.ATTACK for c in (few.standing or []))
+
+    # Suite incomplete (Glial only) → no attack even at 20 Roaches.
+    incomplete = kernel.step(
+        WorldState(
+            **{**base, "upgrades": {"GLIALRECONSTITUTION"}},
+            unit_counts={"DRONE": 35, "QUEEN": 2, "ROACH": 20},
+        )
+    )
+    assert all(
+        c.command_type != CommandType.ATTACK for c in (incomplete.standing or [])
+    )
 
     enough = kernel.step(
         WorldState(**base, unit_counts={"DRONE": 35, "QUEEN": 2, "ROACH": 20})

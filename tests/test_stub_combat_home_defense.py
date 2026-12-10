@@ -180,6 +180,89 @@ def test_defend_command_attacks_threats_near_base():
     assert all(not u.move.called or u.attack.called for u in army)
 
 
+def test_home_defense_kites_on_cooldown_vs_units():
+    """L55: home raid Roaches stutter-step ~3 while cooling vs combatants."""
+    home = Point2((10.0, 50.0))
+    natural = Point2((40.0, 50.0))
+    army = [
+        _roach(tag=i, x=38.0 + 0.3 * i, y=50.0) for i in range(1, 5)
+    ]
+    for r in army:
+        r.weapon_cooldown = 12.0  # mid-CD → kite, not park soft-lock
+    marine = _marine(tag=9, x=39.0, y=51.0)
+    bot = _bot(army, [marine], home=home, natural=natural)
+    ctrl = StubCombatController()
+    for r in army:
+        ctrl._weapon_cd_peak[int(r.tag)] = 15.0
+    cmd = Command(command_type=CommandType.DEFEND, target_pos=home)
+    ctrl.apply(bot, cmd)
+
+    for u in army:
+        u.move.assert_called()
+        u.attack.assert_not_called()
+        dest = u.move.call_args[0][0]
+        assert isinstance(dest, Point2)
+        # Toward home (west of natural park).
+        assert dest.x < u.position.x
+
+
+def test_home_defense_attacks_when_weapon_ready():
+    """L18/L55: after CD finishes, home defense must attack (no forever move)."""
+    home = Point2((10.0, 50.0))
+    natural = Point2((40.0, 50.0))
+    army = [
+        _roach(tag=i, x=38.0 + 0.3 * i, y=50.0) for i in range(1, 5)
+    ]
+    for r in army:
+        r.weapon_cooldown = 1.0  # ~ready (≤10% of peak 15)
+    marine = _marine(tag=9, x=39.0, y=51.0)
+    bot = _bot(army, [marine], home=home, natural=natural)
+    ctrl = StubCombatController()
+    for r in army:
+        ctrl._weapon_cd_peak[int(r.tag)] = 15.0
+    cmd = Command(command_type=CommandType.DEFEND, target_pos=home)
+    ctrl.apply(bot, cmd)
+
+    for u in army:
+        u.attack.assert_called()
+
+
+def test_defend_fights_raiders_on_natural_front_park():
+    """
+    DEFEND must fight raiders on the natural-front park, not only inside the
+    10-radius hatch bubble (L18 soft-lock regression).
+    """
+    from src.runtime.stub_combat_controller import own_natural_front_park_point
+
+    home = Point2((10.0, 10.0))
+    natural = Point2((40.0, 30.0))
+    enemy_start = Point2((100.0, 100.0))
+    bot_probe = _bot([], [], home=home, natural=natural)
+    bot_probe.enemy_start_locations = [enemy_start]
+    front = own_natural_front_park_point(bot_probe)
+    assert front is not None
+    assert float(front.distance_to(home)) > 10.0
+    army = [
+        _roach(tag=i, x=front.x + 0.3 * i, y=front.y) for i in range(1, 5)
+    ]
+    # Past the park toward the enemy: outside hatch/natural 10-bubbles, still
+    # in contact with the home-guard Roaches.
+    raid_pt = front.towards(enemy_start, 6.0)
+    raider = _marine(tag=9, x=raid_pt.x, y=raid_pt.y)
+    assert float(raider.position.distance_to(home)) > 10.0
+    assert float(raider.position.distance_to(natural)) > 10.0
+    assert float(raider.position.distance_to(army[0].position)) <= 14.0
+    bot = _bot(army, [raider], home=home, natural=natural)
+    bot.enemy_start_locations = [enemy_start]
+    ctrl = StubCombatController()
+    cmd = Command(command_type=CommandType.DEFEND, target_pos=home)
+    ctrl.apply(bot, cmd)
+
+    for u in army:
+        u.attack.assert_called()
+        assert not u.move.called or u.attack.called
+
+
 def test_no_standing_combat_still_defends_base_raid():
     """
     After ATTACK standing is cleared (roach-wave wait), a home raid must still

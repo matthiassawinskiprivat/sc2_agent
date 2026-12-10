@@ -1,9 +1,7 @@
-# Mid-game vs Terran (wall or crushed ling wave): Baneling Nest + spend
-# resources on the best matchup (Banelings vs Marines, Lings vs Marauders, …).
-# No hard army caps — produce until supply/larva/gas run out.
-# Keep expanding / queens / drones so minerals do not bank unused on one base.
-# After crush: Lair → Centrifugal Hooks; combat releases on Baneling rebound
-# (not Roach-only). Excess gas is bled by the executor (>1000 → pull off).
+# Mid-game vs Terran (wall or crushed ling wave): Baneling Nest rush.
+# Planner/milestones own BO: gas trio + nest → natural → Lair ASAP → Hooks →
+# second gas → continuous Ling/Baneling waves. Attack gate is combat
+# (Hooks + ≥60 army bodies). Pre-Hooks Baneling morph only under threat (L40).
 name: bane_transition
 switch:
   when: {}
@@ -17,17 +15,19 @@ goals:
     type: supply_buffer
     min_left: 4
 
-  # 16 mineral + 3 gas = 19 drones (gas reserved via mine_gas).
+  # Soft drone floor while planner caps at ~20 through Hooks (+3 on 2nd gas).
   - id: drones
     type: have
     unit: DRONE
-    count: 19
+    count: 20
     priority: 25
 
   - id: pool
     type: have
     unit: SPAWNINGPOOL
     count: 1
+    # E8: stock tech — rebuild if destroyed (gap also boosts to prio 4 in code).
+    priority: 8
 
   - id: extractor
     type: have
@@ -38,8 +38,7 @@ goals:
         SPAWNINGPOOL: 1
     priority: 15
 
-  # Dual gas ASAP — Baneling morphs are 25 gas each; iter3 froze at 22g
-  # with one trio after the nest spend and never morphing.
+  # Opening trio — planner keeps 3 through nest/expand (never pause for drones).
   - id: mine_gas
     type: mine_gas
     worker_count: 3
@@ -48,16 +47,6 @@ goals:
         EXTRACTOR: 1
     priority: 40
 
-  - id: mine_gas_dual_early
-    type: mine_gas
-    worker_count: 6
-    after:
-      ready:
-        EXTRACTOR: 2
-    priority: 41
-
-  # Tech before army (14) and dual-gas (13). Prio 11 matches ling_rush so the
-  # nest keeps winning the macro slot after the strategy switch.
   - id: baneling_nest
     type: have
     unit: BANELINGNEST
@@ -68,7 +57,18 @@ goals:
         EXTRACTOR: 1
     priority: 11
 
-  # Baneling speed needs Lair (burnysc2: CENTRIFICALHOOKS).
+  # Natural after nest started (planner: gas trio first, then bank 300).
+  - id: expand_natural
+    type: expand_map
+    after:
+      ready:
+        BANELINGNEST: 1
+    when:
+      minerals_gte: 300
+    priority: 12
+
+  # Lair as soon as nest ready + 100 gas — do not wait for a Ling count.
+  # Planner/phase still refuses Lair until the natural is started.
   - id: lair
     type: have
     unit: LAIR
@@ -77,11 +77,10 @@ goals:
       ready:
         SPAWNINGPOOL: 1
         BANELINGNEST: 1
-        HATCHERY: 1
     when:
       minerals_gte: 150
       vespene_gte: 100
-    priority: 12
+    priority: 13
 
   - id: baneling_speed
     type: research
@@ -93,7 +92,88 @@ goals:
     when:
       minerals_gte: 150
       vespene_gte: 100
+    priority: 14
+
+  # L49: Siege Tanks → hatch-side Overlord speed before Hooks so vision
+  # posts can keep up with the Baneling wave (parallel building; bank first).
+  - id: overlord_speed_vs_tanks
+    type: research
+    upgrade: OVERLORDSPEED
+    after:
+      ready:
+        LAIR: 1
+    when:
+      enemy_siege_tanks: true
+    priority: 13
+
+  # Hatch-side after Lair — OLs keep up with Ling/Bane speed.
+  - id: overlord_speed
+    type: research
+    upgrade: OVERLORDSPEED
+    after:
+      ready:
+        LAIR: 1
     priority: 15
+
+  # L43: cloaked / burrowed → Overseers (1 per 5) + OL speed.
+  - id: overlord_speed_vs_cloak
+    type: research
+    upgrade: OVERLORDSPEED
+    after:
+      ready:
+        LAIR: 1
+    when:
+      enemy_cloak: true
+    priority: 11
+
+  - id: overseer_vs_cloak
+    type: have
+    unit: OVERSEER
+    count: 1
+    count_from: ENEMY_CLOAKED
+    after:
+      ready:
+        LAIR: 1
+        OVERLORD: 1
+    when:
+      enemy_cloak: true
+    priority: 12
+
+  # L44: enemy air → home Hydra Den after Lair (bank-gated).
+  - id: hydra_den
+    type: have
+    unit: HYDRALISKDEN
+    count: 1
+    after:
+      ready:
+        LAIR: 1
+        SPAWNINGPOOL: 1
+    when:
+      enemy_air: true
+      minerals_gte: 500
+    priority: 11
+
+  - id: hydras_anti_air
+    type: have
+    unit: HYDRALISK
+    count: 8
+    count_from: ENEMY_AIR
+    after:
+      ready:
+        HYDRALISKDEN: 1
+    when:
+      enemy_air: true
+    priority: 12
+
+  - id: army_anti_air
+    type: compose
+    units: [HYDRALISK, ZERGLING, BANELING]
+    after:
+      ready:
+        HYDRALISKDEN: 1
+    when:
+      enemy_air: true
+    priority: 16
 
   - id: queens_per_base
     type: have
@@ -107,21 +187,6 @@ goals:
       minerals_gte: 150
     priority: 18
 
-  # Extra queen per hatch when minerals bank — larva is the bottleneck.
-  - id: queens_bank_spend
-    type: have
-    unit: QUEEN
-    count: 2
-    count_from: HATCHERY
-    after:
-      ready:
-        SPAWNINGPOOL: 1
-        QUEEN: 1
-    when:
-      minerals_gte: 500
-    priority: 16
-
-  # Standing inject — does not compete with Hatch / Nest for the macro slot.
   - id: inject
     type: inject
     after:
@@ -129,64 +194,18 @@ goals:
         QUEEN: 1
     priority: 19
 
-  # Hatch does not use larva; army still wins while producible (prio 14).
-  - id: expand_map
-    type: expand_map
-    after:
-      ready:
-        SPAWNINGPOOL: 1
-        QUEEN: 1
-    when:
-      minerals_gte: 300
-    priority: 17
-
-  # High mineral bank → take the next base before idle 2k minerals.
-  - id: expand_bank_spend
-    type: expand_map
-    after:
-      ready:
-        SPAWNINGPOOL: 1
-    when:
-      minerals_gte: 800
-    priority: 10
-
-  - id: drones_saturate
-    type: have
-    unit: DRONE
-    count: 22
-    count_per: HATCHERY
-    after:
-      ready:
-        SPAWNINGPOOL: 1
-        BANELINGNEST: 1
-    when:
-      minerals_gte: 350
-    priority: 28
-
-  # Second geyser as soon as the first is up — nest can wait one drone;
-  # Baneling gas cannot wait for the nest (iter3: nest@3:15, gas stuck 22).
-  - id: extractors_dual_home
+  # Second gas only after Hooks (planner phase ARMY); +3 drones.
+  - id: extractors_dual
     type: have
     unit: EXTRACTOR
     count: 2
-    after:
-      ready:
-        EXTRACTOR: 1
-        SPAWNINGPOOL: 1
-    when:
-      minerals_gte: 75
-    priority: 13
-
-  - id: extractors_per_base
-    type: have
-    unit: EXTRACTOR
-    count: 2
-    count_per: HATCHERY
     after:
       ready:
         BANELINGNEST: 1
         EXTRACTOR: 1
         HATCHERY: 2
+      upgrade:
+        CENTRIFICALHOOKS: 1
     when:
       minerals_gte: 75
     priority: 15
@@ -199,41 +218,31 @@ goals:
         EXTRACTOR: 2
     priority: 40
 
-  - id: mine_gas_quad
-    type: mine_gas
-    worker_count: 12
+  # Macro Hatch after Hooks — larva only, not an eco expand (no more drones).
+  - id: expand_macro
+    type: expand_map
     after:
       ready:
-        EXTRACTOR: 4
-    priority: 40
+        SPAWNINGPOOL: 1
+        QUEEN: 1
+      upgrade:
+        CENTRIFICALHOOKS: 1
+    when:
+      minerals_gte: 500
+    priority: 17
 
-  # Lings via larva (macro). Baneling morph is forced every frame in the
-  # executor when nest+gas are up — a BANELING-only compose gap starved larva
-  # forever when morph failed (iter9: 440m/42g, army stuck at 29).
+  # Lings via larva always. Baneling morph (L40): emergency only before Hooks.
   - id: army
     type: compose
     units: [ZERGLING, BANELING]
     after:
       ready:
         SPAWNINGPOOL: 1
-    priority: 14
+    priority: 16
 
-  # Keep pressure while Banelings morph (do not wait for a full wedge).
-  - id: attack_rebuild
+  # L39: attack only after Hooks; kernel also requires ≥60 army bodies.
+  - id: attack_baneling_wave
     type: attack_main
     when:
-      ready:
-        BANELINGNEST: 1
-        ZERGLING: 8
-
-  - id: attack
-    type: attack_main
-    when:
-      ready:
-        ZERGLING: 12
-
-  - id: attack_baneling_wedge
-    type: attack_main
-    when:
-      ready:
-        BANELING: 4
+      upgrade:
+        CENTRIFICALHOOKS: 1

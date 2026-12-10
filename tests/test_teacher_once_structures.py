@@ -33,9 +33,21 @@ def _bot(*, structure_amount: int = 0, already_pending: int = 0, loop: int = 10)
     workers.idle.first = worker
     workers.closest_to = MagicMock(return_value=worker)
 
+    # Nest/warren placement needs a finished pool for creep/tech probes.
+    pool = SimpleNamespace(
+        type_id=UnitTypeId.SPAWNINGPOOL,
+        position=Point2((24.0, 24.0)),
+        tag=99,
+    )
+
     def structures_call(unit_type=None):
         if unit_type is None:
-            return []
+            return [pool]
+        if unit_type == UnitTypeId.SPAWNINGPOOL:
+            q = _StructQuery(1)
+            q.ready = [pool]
+            q.__iter__ = lambda self: iter([pool])
+            return q
         return _StructQuery(structure_amount)
 
     bot = SimpleNamespace(

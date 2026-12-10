@@ -5,7 +5,9 @@ from __future__ import annotations
 from src.teacher.goals import Goal, GoalType, gaps_from_strategy
 from src.teacher.modules.commands_from_gaps import command_from_macro_gap
 from src.teacher.supply import (
+    MAX_SUPPLY_CAP,
     infer_next_army_unit,
+    overlord_cap_headroom,
     overlords_to_build,
 )
 from src.teacher.world_state import WorldState
@@ -115,3 +117,71 @@ def test_cannot_queue_overlords_without_minerals():
         structure_counts={"ROACHWARREN": 1},
     )
     assert overlords_to_build(world, min_left=4) == 0
+
+
+def test_no_overlords_when_supply_cap_at_200():
+    """Once the SC2 supply ceiling is reached, stop training Overlords."""
+    world = WorldState(
+        minerals=2000,
+        vespene=500,
+        larva=8,
+        supply_cap=MAX_SUPPLY_CAP,
+        supply_left=40,
+        supply_used=160,
+        structure_counts={"ROACHWARREN": 1, "SPAWNINGPOOL": 1},
+    )
+    assert overlord_cap_headroom(world) == 0
+    assert overlords_to_build(world, min_left=4) == 0
+    goals = [Goal(id="supply", type=GoalType.SUPPLY_BUFFER, min_left=4, priority=0)]
+    assert gaps_from_strategy(world, goals) == []
+
+
+def test_no_overlords_when_pending_fills_cap():
+    """Pending cocoons that will hit 200 also block new Overlords."""
+    world = WorldState(
+        minerals=2000,
+        vespene=500,
+        larva=8,
+        supply_cap=184,  # +2×8 pending → 200
+        supply_left=2,
+        pending_counts={"OVERLORD": 2},
+        structure_counts={"ROACHWARREN": 1},
+    )
+    assert overlord_cap_headroom(world) == 0
+    assert overlords_to_build(world, min_left=4) == 0
+
+
+def test_overlords_clamp_to_cap_headroom():
+    """Near the ceiling, only queue OLs that still raise the cap."""
+    world = WorldState(
+        minerals=2000,
+        vespene=500,
+        larva=8,
+        supply_cap=192,  # room for one more OL (+8 → 200)
+        supply_left=0,
+        pending_counts={},
+        structure_counts={"ROACHWARREN": 1},
+    )
+    assert overlord_cap_headroom(world) == 1
+    assert overlords_to_build(world, min_left=4) == 1
+
+
+def test_have_overlord_gap_stops_at_supply_cap():
+    """Fixed HAVE Overlord goals must not keep training past the 200 cap."""
+    world = WorldState(
+        minerals=2000,
+        larva=4,
+        supply_cap=MAX_SUPPLY_CAP,
+        supply_left=50,
+        unit_counts={"OVERLORD": 10},
+    )
+    goals = [
+        Goal(
+            id="more_ols",
+            type=GoalType.HAVE,
+            unit="OVERLORD",
+            count=20,
+            priority=5,
+        )
+    ]
+    assert gaps_from_strategy(world, goals) == []

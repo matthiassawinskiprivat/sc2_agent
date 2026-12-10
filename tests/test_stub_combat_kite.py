@@ -193,3 +193,49 @@ def test_controller_roaches_kite_while_cooling_then_attack_when_ready():
         r.attack.reset_mock()
     ctrl.apply(bot, cmd)
     assert any(r.attack.called for r in roaches)
+
+
+def test_stutter_step_skips_buildings_only():
+    """L55: chewing a Hatchery alone must not trigger cooldown kite."""
+    home = Point2((10.0, 50.0))
+    roaches = [
+        _roach(tag=i, x=55.0 + 0.2 * i, y=50.0, weapon_cooldown=16.0)
+        for i in range(1, 13)
+    ]
+    ctrl = StubCombatController()
+    for r in roaches:
+        ctrl._weapon_cd_peak[int(r.tag)] = 20.0
+    hatch = MagicMock()
+    hatch.tag = 200
+    hatch.type_id = UnitTypeId.HATCHERY
+    hatch.is_structure = True
+    hatch.is_worker = False
+    hatch.position = Point2((60.0, 50.0))
+    hatch.health = 1500.0
+    hatch.health_max = 1500.0
+    hatch.shield = 0.0
+    hatch.ground_dps = 0.0
+    hatch.ground_range = 0.0
+    hatch.air_dps = 0.0
+    hatch.is_flying = False
+    hatch.armor = 1.0
+    hatch.armor_upgrade_level = 0
+    hatch.bonus_damage = None
+    hatch.distance_to = lambda other, _p=Point2((60.0, 50.0)): _p.distance_to(
+        other if isinstance(other, Point2) else other.position
+    )
+    bot = SimpleNamespace(
+        units=roaches,
+        enemy_units=[],
+        enemy_structures=[hatch],
+        townhalls=MagicMock(exists=True, first=SimpleNamespace(position=home)),
+        start_location=home,
+        has_creep=lambda p: True,
+        do=MagicMock(),
+    )
+    cmd = Command(command_type=CommandType.ATTACK, target_pos=Point2((90.0, 50.0)))
+    ctrl.apply(bot, cmd)
+
+    # No combatants → no kite; Roaches keep attacking / marching the building.
+    for r in roaches:
+        assert not r.move.called or r.attack.called

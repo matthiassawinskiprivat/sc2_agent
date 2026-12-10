@@ -183,6 +183,8 @@ _FOCUS_PICK_RADIUS = 22.0  # prefer focus targets near the army centroid
 # Rebound / mid-game waves need a real ball; the opening timing leaves at 6.
 _MIN_ENGAGE_COUNT = 12
 _MIN_TIMING_ENGAGE_COUNT = 6  # matches ling_rush attack / force_forward pool gate
+# Full mineral-line SCV/drone commit (L1/L48). Below this: short poke + fall back.
+_MIN_WORKER_COMMIT_COUNT = 12
 # Force-commit through a screen only for the classic opening pack — larger
 # balls still use the advantage / disengage latch (8–10 ling holds).
 _MAX_TIMING_FORCE_COMMIT = 7
@@ -234,8 +236,9 @@ _PRODUCTION_TYPES = {
     UnitTypeId.ULTRALISKCAVERN,
     UnitTypeId.LURKERDENMP,
 }
-# Banelings hard-prefer these (splash into bio clumps).
-_BANELING_PREFER = {
+# Banelings hard-prefer these (splash into bio / Hellion clumps + SCV line).
+# Combat bio / Hellions first; SCVs next — never walk onto CC while these live.
+_BANELING_PREFER_COMBAT = {
     UnitTypeId.MARINE,
     UnitTypeId.MARAUDER,
     UnitTypeId.GHOST,
@@ -245,6 +248,14 @@ _BANELING_PREFER = {
     UnitTypeId.WIDOWMINE,
     UnitTypeId.WIDOWMINEBURROWED,
 }
+_BANELING_PREFER_WORKER = {
+    UnitTypeId.SCV,
+    UnitTypeId.MULE,
+}
+_BANELING_PREFER = _BANELING_PREFER_COMBAT | _BANELING_PREFER_WORKER
+# Search farther than generic focus — Banelings must not settle on a CC
+# while bio / Hellions / SCVs sit just outside the pack centroid radius.
+_BANELING_FOCUS_RADIUS = 40.0
 # Melee packs hard-targeting a building walk through hostiles — force a
 # retarget when an enemy is this close to the unit (≈ bump / surround range).
 _LOCAL_ACQUIRE_RADIUS = 4.0
@@ -1396,6 +1407,16 @@ _FORCE_FORWARD_OBJECTIVE_RADIUS = 22.0
 # Once a ling is this close to a main-base worker, always hard-attack it
 # (do not Zealot-kite off a free kill at its feet).
 _FORCE_FORWARD_WORKER_STRIKE_RADIUS = 3.5
+# Form-up ring just outside the main (L32): gather ≥6 near this pad before
+# diving in. Own-ramp holds let hatchlings trickle 1–2 at a time.
+# 28 sat under Terran ramp Marine fire on Torches / similar HG mains — keep
+# the pad farther out so form-up is not a free-shot corridor.
+# Tight clump (7) is preferred; arrival (16) still counts as "formed at the
+# front" so Magannatha-style pathing spreads cannot soft-lock a dive-sized
+# pack on forever-``move(staging)`` (matrix: never committed the ling attack).
+_FORCE_FORWARD_STAGING_DIST = 38.0
+_FORCE_FORWARD_FORM_UP_RADIUS = 7.0
+_FORCE_FORWARD_ARRIVAL_RADIUS = 16.0
 
 
 def _near_objective(
@@ -1575,13 +1596,153 @@ def select_objective_focus(
     return select_squad_focus_target(enemies, ready, sticky_tag=sticky_tag)
 
 
-def _siege_tier(unit: Any) -> int:
-    """All-in siege order: 0 townhall, 1 production / tech, 2 everything else."""
+_SPORE_TYPES = {
+    UnitTypeId.SPORECRAWLER,
+    UnitTypeId.SPORECRAWLERUPROOTED,
+}
+_DETECTOR_STRUCTURE_TYPES = set(_SPORE_TYPES) | {
+    UnitTypeId.MISSILETURRET,
+    UnitTypeId.PHOTONCANNON,
+}
+# Mid-map air block / flank (L34–L35).
+_AIR_PATH_BLOCK_RADIUS = 18.0
+_AIR_FLANK_OFFSET = 16.0
+_DETECTOR_BLOCK_RADIUS = 11.0
+_MULTIPRONG_MIN_ARMY = 12
+
+
+def _is_spore(unit: Any) -> bool:
+    return getattr(unit, "type_id", None) in _SPORE_TYPES
+
+
+def _is_brood_lord(unit: Any) -> bool:
+    return getattr(unit, "type_id", None) == UnitTypeId.BROODLORD
+
+
+def _siege_tier(unit: Any, *, prefer_spores: bool = False) -> int:
+    """All-in siege order: optional Spore-first (L37), else TH → production → rest."""
+    if prefer_spores and _is_spore(unit):
+        return -1
     if _is_townhall(unit):
         return 0
     if getattr(unit, "type_id", None) in _PRODUCTION_TYPES:
         return 1
     return 2
+
+
+def unhittable_air_near_pack(
+    enemies: Sequence[Any],
+    pack: Sequence[Any],
+    *,
+    radius: float = _AIR_PATH_BLOCK_RADIUS,
+) -> List[Any]:
+    """Air-to-ground flyers near the pack that ground weapons cannot shoot (L34/L35)."""
+    return [
+        e
+        for e in nearby_air_to_ground(enemies, pack, radius=radius)
+        if not pack_can_hit_enemy(pack, e)
+    ]
+
+
+def enemy_detector_near(
+    point: Point2,
+    enemies: Sequence[Any],
+    *,
+    radius: float = _DETECTOR_BLOCK_RADIUS,
+) -> bool:
+    """True if a Spore / static detector (or Overseer) is near ``point`` (L38)."""
+    for e in enemies:
+        tid = getattr(e, "type_id", None)
+        name = str(getattr(tid, "name", tid) or "").upper()
+        is_det = tid in _DETECTOR_STRUCTURE_TYPES or "OVERSEER" in name
+        if not is_det:
+            # Detection flag when present on live units.
+            # Use ``is True`` so MagicMock auto-attrs do not look like detectors.
+            if getattr(e, "detect", False) is not True and getattr(
+                e, "is_detector", False
+            ) is not True:
+                continue
+        ep = getattr(e, "position", None)
+        if isinstance(ep, Point2) and float(ep.distance_to(point)) <= float(radius):
+            return True
+    return False
+
+
+def flank_point_around_air(
+    origin: Point2,
+    goal: Point2,
+    air: Sequence[Any],
+    *,
+    offset: float = _AIR_FLANK_OFFSET,
+) -> Point2:
+    """
+    Point beside the path to ``goal``, pushed off the air cloud (L35).
+
+    Picks the perpendicular side farther from the air centroid.
+    """
+    if not air:
+        return goal
+    air_cen = _centroid(air)
+    if air_cen is None:
+        return goal
+    try:
+        dx = float(goal.x) - float(origin.x)
+        dy = float(goal.y) - float(origin.y)
+        length = (dx * dx + dy * dy) ** 0.5
+        if length < 1e-3:
+            return goal
+        # Perpendicular unit vector.
+        nx, ny = -dy / length, dx / length
+        left = Point2(
+            (float(origin.x) + dx * 0.45 + nx * offset,
+             float(origin.y) + dy * 0.45 + ny * offset)
+        )
+        right = Point2(
+            (float(origin.x) + dx * 0.45 - nx * offset,
+             float(origin.y) + dy * 0.45 - ny * offset)
+        )
+        if float(left.distance_to(air_cen)) >= float(right.distance_to(air_cen)):
+            return left
+        return right
+    except (TypeError, ValueError):
+        return goal
+
+
+_GROUND_ONLY_SIEGE_AIR_TYPES = frozenset(
+    {
+        UnitTypeId.BROODLORD,
+        UnitTypeId.MUTALISK,
+    }
+)
+
+
+def _is_ground_only_siege_air(unit: Any) -> bool:
+    """Air that ground Roaches cannot answer (L35/L36)."""
+    tid = getattr(unit, "type_id", None)
+    if tid in _GROUND_ONLY_SIEGE_AIR_TYPES:
+        return True
+    return _is_brood_lord(unit)
+
+
+def ground_only_brood_lord_multiprong(
+    enemies: Sequence[Any],
+    pack: Sequence[Any],
+    *,
+    claws: bool,
+) -> bool:
+    """
+    L36: Claws Roach push vs Brood Lords / Mutas with multiple enemy bases.
+
+    Air need not sit on the pack — Mutas raiding home while we siege still
+    qualify so the ball splits / burrow-moves instead of walking home (L34).
+    """
+    if not claws or len(pack) < int(_MULTIPRONG_MIN_ARMY):
+        return False
+    has_siege_air = any(_is_ground_only_siege_air(e) for e in enemies)
+    if not has_siege_air and not unhittable_air_near_pack(enemies, pack):
+        return False
+    ths = [e for e in enemies if _is_townhall(e)]
+    return len(ths) >= 2
 
 
 # Buildings within this of the attack objective (enemy main) count as "main".
@@ -1594,6 +1755,7 @@ def select_all_in_objective(
     *,
     sticky_tag: Optional[int] = None,
     objective: Optional[Point2] = None,
+    prefer_spores: bool = False,
 ) -> Optional[Any]:
     """
     Building the whole all-in pack razes next, or ``None`` if none is known.
@@ -1602,14 +1764,15 @@ def select_all_in_objective(
     the pack off the base — defenders are answered per unit by return fire
     (:func:`select_local_acquire_target` with ``return_fire=True``).
 
-    When ``objective`` is the enemy main (PUSH_MAIN / L22): **main-base
-    buildings first** (townhalls, then production). Do not sticky-siege a
-    natural while the main townhall still stands.
+    Single-ball (**L22**): when ``objective`` is the enemy start and expos are
+    visible, prefer **expansion** townhalls / buildings over the main — more
+    resources left there. Multiprong (**L36**) overrides this via per-wing
+    marches; ``prefer_spores`` (L37) still beats Hatch on a prong.
 
-    - Keeps ``sticky_tag`` while that building stands — unless it is an expo
-      and the main still has a townhall / buildings.
-    - Else buildings near the pack; among those townhalls, then production /
-      tech, then the rest; ties go to the closest.
+    - Keeps ``sticky_tag`` while that building stands (unless Spore-first
+      under multiprong drops a non-Spore sticky).
+    - Else buildings near the pack; townhalls, then production / tech, then
+      the rest; ties go to the closest.
     - Flying (lifted) buildings the pack cannot shoot are never picked.
     """
     buildings = [
@@ -1626,42 +1789,64 @@ def select_all_in_objective(
             return False
         return float(pos.distance_to(center)) <= _MAIN_SIEGE_RADIUS
 
-    main_pool: List[Any] = []
-    if isinstance(objective, Point2):
+    def _tier(b: Any) -> int:
+        return _siege_tier(b, prefer_spores=prefer_spores)
+
+    # L37: Spore in pack reach wins immediately under multiprong.
+    if prefer_spores:
+        anchor = _centroid(ready)
+        if anchor is None and ready:
+            anchor = getattr(ready[0], "position", None)
+        if isinstance(anchor, Point2):
+            near_spores = [
+                b
+                for b in buildings
+                if _is_spore(b)
+                and isinstance(getattr(b, "position", None), Point2)
+                and float(b.position.distance_to(anchor)) <= _FOCUS_PICK_RADIUS
+            ]
+            if near_spores:
+                return min(
+                    near_spores,
+                    key=lambda b: float(b.position.distance_to(anchor)),
+                )
+
+    # L22 single-ball: known expos beat the main when both are visible.
+    # (L36 multiprong does not use this path for wing targets the same way —
+    # wings already march to distinct townhalls; prefer_spores skips the
+    # expo-vs-main force so Spore/Hatch tier can apply at the objective.)
+    if isinstance(objective, Point2) and not prefer_spores:
+        expo_buildings = [
+            b for b in buildings if not _near_objective(b, objective)
+        ]
+        expo_ths = [b for b in expo_buildings if _is_townhall(b)]
+        sticky_expo = _unit_by_tag(expo_buildings, sticky_tag)
+        if sticky_expo is not None:
+            return sticky_expo
+        anchor = _centroid(ready)
+        if anchor is None and ready:
+            anchor = getattr(ready[0], "position", None)
+
+        def _d_expo(e: Any) -> float:
+            if not isinstance(anchor, Point2):
+                return 0.0
+            dist = _unit_distance(e, anchor)
+            return dist if dist is not None else 1e9
+
+        if expo_ths:
+            return min(expo_ths, key=_d_expo)
+        if expo_buildings:
+            return min(expo_buildings, key=lambda b: (_tier(b), _d_expo(b)))
+        # No expo left — finish the main site.
         main_pool = [b for b in buildings if _near_objective(b, objective)]
-        main_ths = [b for b in main_pool if _is_townhall(b)]
-        if main_ths:
-            # Living main townhall always wins over expos / sticky natural.
-            anchor = _centroid(ready)
-            if anchor is None and ready:
-                anchor = getattr(ready[0], "position", None)
-
-            def _d_main(e: Any) -> float:
-                if not isinstance(anchor, Point2):
-                    return float(e.position.distance_to(objective))
-                dist = _unit_distance(e, anchor)
-                return dist if dist is not None else 1e9
-
-            return min(main_ths, key=_d_main)
         if main_pool:
-            # Main site still has buildings — finish them before expos.
             sticky = _unit_by_tag(main_pool, sticky_tag)
             if sticky is not None:
                 return sticky
-            anchor = _centroid(ready)
-            if anchor is None and ready:
-                anchor = getattr(ready[0], "position", None)
-
-            def _d_mp(e: Any) -> float:
-                if not isinstance(anchor, Point2):
-                    return 0.0
-                dist = _unit_distance(e, anchor)
-                return dist if dist is not None else 1e9
-
-            return min(main_pool, key=lambda b: (_siege_tier(b), _d_mp(b)))
+            return min(main_pool, key=lambda b: (_tier(b), _d_expo(b)))
 
     sticky = _unit_by_tag(buildings, sticky_tag)
-    if sticky is not None:
+    if sticky is not None and not prefer_spores:
         return sticky
 
     anchor = _centroid(ready)
@@ -1676,7 +1861,7 @@ def select_all_in_objective(
 
     near = [b for b in buildings if _dist(b) <= _FOCUS_PICK_RADIUS]
     pool = near if near else buildings
-    return min(pool, key=lambda b: (_siege_tier(b), _dist(b)))
+    return min(pool, key=lambda b: (_tier(b), _dist(b)))
 
 
 def front_units_in_contact(
@@ -1860,11 +2045,18 @@ def select_local_acquire_target(
     reach = max(_LOCAL_ACQUIRE_RADIUS, own_range + 0.75)
 
     skip_zealot = _is_fragile_melee(unit) and not return_fire
+    baneling = _is_baneling(unit)
     mobiles: List[Any] = []
     for e in enemies:
         if e is assigned and not _is_siege_objective(assigned):
             continue
-        if _is_worker(e) or _is_ignored_enemy_morph(e):
+        # Banelings may bump-acquire SCVs / preferred bio; other units skip
+        # workers so sized harass peels stay on the townhall.
+        if _is_worker(e) and not (
+            baneling and getattr(e, "type_id", None) in _BANELING_PREFER_WORKER
+        ):
+            continue
+        if _is_ignored_enemy_morph(e):
             continue
         if _is_broodling(e) and not return_fire:
             continue
@@ -1896,6 +2088,15 @@ def select_local_acquire_target(
     if not mobiles:
         return None
 
+    if baneling:
+        return min(
+            mobiles,
+            key=lambda e: (
+                _baneling_prefer_tier(e),
+                unit_vitality(e),
+                float(unit.distance_to(e)),
+            ),
+        )
     return min(
         mobiles,
         key=lambda e: (unit_vitality(e), float(unit.distance_to(e))),
@@ -1964,6 +2165,64 @@ def assign_worker_squads(
     return out
 
 
+def assign_combat_squads(
+    attackers: Sequence[Any],
+    combatants: Sequence[Any],
+    *,
+    ref: Optional[Point2] = None,
+) -> Dict[int, Any]:
+    """
+    Split the pack across combatants (detachment-sized squads).
+
+    Never piles the whole army onto one Marine / Ling while peers are free.
+    Surplus after every combatant has a squad sticks on the nearest fight
+    (still no worker peel — caller decides).
+    """
+    out: Dict[int, Any] = {}
+    if not attackers or not combatants:
+        return out
+    ordered = order_outer_targets(combatants, ref=ref)
+    remaining = list(attackers)
+    for foe in ordered:
+        if not remaining:
+            break
+        fpos = getattr(foe, "position", None)
+        if isinstance(fpos, Point2):
+            remaining.sort(
+                key=lambda u: float(
+                    getattr(u, "position", fpos).distance_to(fpos)
+                )
+            )
+        n = max(1, int(detachment_size_for_target(foe, remaining)))
+        # Cap so later combatants still get bodies when the pack is large.
+        foes_left = len(ordered) - ordered.index(foe)
+        fair = max(1, (len(remaining) + foes_left - 1) // foes_left)
+        n = max(1, min(n, fair, len(remaining)))
+        squad = remaining[:n]
+        remaining = remaining[n:]
+        for u in squad:
+            tag = getattr(u, "tag", None)
+            if tag is not None:
+                out[int(tag)] = foe
+    if remaining and ordered:
+        # Spill onto nearest remaining combatant (keep fighting, not SCVs).
+        for u in remaining:
+            up = getattr(u, "position", None)
+            if isinstance(up, Point2):
+                foe = min(
+                    ordered,
+                    key=lambda e: float(
+                        getattr(e, "position", up).distance_to(up)
+                    ),
+                )
+            else:
+                foe = ordered[0]
+            tag = getattr(u, "tag", None)
+            if tag is not None:
+                out[int(tag)] = foe
+    return out
+
+
 _EXPO_WATCH_ISOLATED_WORKER_RADIUS = 10.0
 _EXPO_WATCH_ARMY_LEFT_BASE = 28.0
 _EXPO_WATCH_SHADOW_DIST = 14.0  # keep this far from army centroid
@@ -2013,11 +2272,13 @@ def _is_force_forward_diver(unit: Any) -> bool:
 
 def force_forward_dive_floor(enemies: Sequence[Any]) -> int:
     """
-    Minimum dive bodies before leaving home.
+    Minimum divers that must form up in front of the enemy base (L32).
 
     Always ≥ ``_MIN_TIMING_ENGAGE_COUNT`` (6). When enemy combat is visible,
     require at least that many divers (capped at ``_MIN_ENGAGE_COUNT``) so
-    2-ling SCV taps and tip-trickles never leave.
+    2-ling SCV taps and tip-trickles never dive. Opening the form-up still
+    only enables a **short worker poke** (L48) until
+    ``_MIN_WORKER_COMMIT_COUNT`` bodies are ready for a full SCV commit.
     """
     combat_n = sum(
         1
@@ -2028,6 +2289,77 @@ def force_forward_dive_floor(enemies: Sequence[Any]) -> int:
         _MIN_TIMING_ENGAGE_COUNT,
         min(_MIN_ENGAGE_COUNT, int(combat_n)),
     )
+
+
+def force_forward_full_worker_commit(ready_count: int) -> bool:
+    """True when the pack is large enough to deathball the mineral line (L1/L48)."""
+    return int(ready_count) >= int(_MIN_WORKER_COMMIT_COUNT)
+
+
+def pack_has_metabolic_boost(bot: Any) -> bool:
+    """True when Metabolic Boost (Zergling speed) is finished."""
+    return bot_has_upgrade(bot, UpgradeId.ZERGLINGMOVEMENTSPEED)
+
+
+def force_forward_staging_point(
+    target: Point2,
+    home: Optional[Point2],
+) -> Point2:
+    """
+    Rally just outside the dive objective (enemy main / FE), toward home.
+
+    Pack gathers here until the dive floor is met, then commits together.
+    """
+    if not isinstance(target, Point2):
+        return target
+    if isinstance(home, Point2):
+        try:
+            if float(target.distance_to(home)) > _FORCE_FORWARD_STAGING_DIST + 1.0:
+                return target.towards(home, _FORCE_FORWARD_STAGING_DIST)
+        except (TypeError, ValueError):
+            pass
+    return target
+
+
+def _at_force_forward_form_up(
+    unit: Any,
+    staging: Point2,
+    *,
+    radius: float = _FORCE_FORWARD_FORM_UP_RADIUS,
+) -> bool:
+    """True if the unit is in the tight L32 form-up clump at the staging pad."""
+    pos = getattr(unit, "position", None)
+    if not isinstance(pos, Point2) or not isinstance(staging, Point2):
+        return False
+    try:
+        return float(pos.distance_to(staging)) <= float(radius)
+    except (TypeError, ValueError):
+        return False
+
+
+def _at_or_past_force_forward_staging(
+    unit: Any,
+    staging: Point2,
+    target: Point2,
+) -> bool:
+    """True if at the form-up pad or already past it toward the objective.
+
+    Kept for mid-fight / objective helpers. **L32 gather** uses
+    :func:`_at_force_forward_form_up` only — do not open the dive on this.
+    """
+    if _at_force_forward_form_up(unit, staging):
+        return True
+    pos = getattr(unit, "position", None)
+    if not isinstance(pos, Point2) or not isinstance(staging, Point2):
+        return False
+    try:
+        if isinstance(target, Point2):
+            return float(pos.distance_to(target)) <= float(
+                staging.distance_to(target)
+            ) + 1.0
+    except (TypeError, ValueError):
+        return False
+    return False
 
 
 def select_expo_watch_tip(
@@ -2327,6 +2659,151 @@ def _is_baneling(unit: Any) -> bool:
     return getattr(unit, "type_id", None) in _BANELING_TYPES
 
 
+# --- Siege Tank hold / dive (L49–L52) -----------------------------------------
+# Sieged tanks out-range Lings/Banelings (~13). Hold just outside that ring,
+# then all-in when they unsiege. Once the dive latches, never peel.
+_SIEGE_TANK_MOBILE = UnitTypeId.SIEGETANK
+_SIEGE_TANK_SIEGED = UnitTypeId.SIEGETANKSIEGED
+_SIEGE_TANK_TYPES = {_SIEGE_TANK_MOBILE, _SIEGE_TANK_SIEGED}
+# Live weapon range is preferred; this is the fallback when mocks omit it.
+_SIEGED_TANK_RANGE_FALLBACK = 13.0
+_TANK_HOLD_MARGIN = 1.5
+# Overlord posts: close enough for OL sight (~11) on the tank ball, outside
+# typical bio AA (Marine 5). Ground-AA evade still peels if a Turret/Thor
+# reaches them.
+_TANK_OL_STANDOFF = 12.0
+_TANK_OL_POST_COUNT = 3
+
+
+def is_siege_tank(unit: Any) -> bool:
+    """True for mobile or sieged Siege Tank."""
+    return getattr(unit, "type_id", None) in _SIEGE_TANK_TYPES
+
+
+def is_sieged_tank(unit: Any) -> bool:
+    """True only while the tank is in siege mode."""
+    return getattr(unit, "type_id", None) == _SIEGE_TANK_SIEGED
+
+
+def list_enemy_siege_tanks(enemies: Sequence[Any]) -> List[Any]:
+    return [e for e in enemies if is_siege_tank(e)]
+
+
+def list_sieged_tanks(enemies: Sequence[Any]) -> List[Any]:
+    return [e for e in enemies if is_sieged_tank(e)]
+
+
+def sieged_tank_hold_radius(enemies: Sequence[Any]) -> float:
+    """
+    Distance Lings/Banelings must keep from the nearest sieged tank.
+
+    Uses live ``ground_range`` / weapon range when present, else 13 + margin.
+    """
+    sieged = list_sieged_tanks(enemies)
+    if not sieged:
+        return 0.0
+    max_r = 0.0
+    for t in sieged:
+        r = unit_weapon_range(t)
+        if r <= 0.0:
+            r = _SIEGED_TANK_RANGE_FALLBACK
+        max_r = max(max_r, float(r))
+    return max_r + _TANK_HOLD_MARGIN
+
+
+def tank_army_centroid(enemies: Sequence[Any]) -> Optional[Point2]:
+    """Centroid of visible Siege Tanks (prefer sieged), else None."""
+    tanks = list_sieged_tanks(enemies) or list_enemy_siege_tanks(enemies)
+    return _centroid(tanks)
+
+
+def tank_hold_ring_points(
+    center: Point2,
+    n: int,
+    *,
+    radius: float,
+    facing_from: Optional[Point2] = None,
+) -> List[Point2]:
+    """
+    Evenly spaced hold / surround posts on a circle around ``center``.
+
+    When ``facing_from`` is set, the first post sits on the approach vector
+    (own pack → tanks) so the closest arc faces our army; the rest surround.
+    """
+    if n <= 0 or radius <= 0.0:
+        return []
+    base_angle = 0.0
+    if isinstance(facing_from, Point2) and float(center.distance_to(facing_from)) > 1e-3:
+        dx = float(facing_from.x) - float(center.x)
+        dy = float(facing_from.y) - float(center.y)
+        base_angle = math.atan2(dy, dx)
+    step = (2.0 * math.pi) / float(n)
+    out: List[Point2] = []
+    for i in range(n):
+        a = base_angle + step * float(i)
+        out.append(
+            Point2(
+                (
+                    float(center.x) + radius * math.cos(a),
+                    float(center.y) + radius * math.sin(a),
+                )
+            )
+        )
+    return out
+
+
+def tank_vision_ol_posts(
+    center: Point2,
+    *,
+    n: int = _TANK_OL_POST_COUNT,
+    radius: float = _TANK_OL_STANDOFF,
+    facing_from: Optional[Point2] = None,
+) -> List[Point2]:
+    """Overlord vision posts around a tank army (L50)."""
+    return tank_hold_ring_points(
+        center, n, radius=radius, facing_from=facing_from
+    )
+
+
+def should_hold_vs_sieged_tanks(
+    enemies: Sequence[Any],
+    *,
+    dive_committed: bool = False,
+) -> bool:
+    """
+    L51: hold outside sieged range until tanks unsiege.
+
+    Once ``dive_committed``, never re-enter hold (L52 no-retreat).
+    """
+    if dive_committed:
+        return False
+    return bool(list_sieged_tanks(enemies))
+
+
+def tanks_unsieged_for_dive(enemies: Sequence[Any]) -> bool:
+    """
+    True when we see tanks and none are still sieged — dive window (L51).
+
+    Empty / no tanks → False (caller keeps marching on other logic).
+    """
+    tanks = list_enemy_siege_tanks(enemies)
+    if not tanks:
+        return False
+    return not any(is_sieged_tank(t) for t in tanks)
+
+
+def _baneling_prefer_tier(enemy: Any) -> int:
+    """0 = bio/Hellion, 1 = SCV/MULE, 2 = other (unused)."""
+    tid = getattr(enemy, "type_id", None)
+    if tid in _BANELING_PREFER_COMBAT:
+        return 0
+    if tid in _BANELING_PREFER_WORKER or _is_worker(enemy):
+        # Only SCV/MULE are in the prefer set; keep workers out of generic path.
+        if tid in _BANELING_PREFER_WORKER:
+            return 1
+    return 2
+
+
 def prefer_baneling_target(
     enemies: Sequence[Any],
     baneling: Any,
@@ -2334,9 +2811,10 @@ def prefer_baneling_target(
     fallback: Optional[Any] = None,
 ) -> Optional[Any]:
     """
-    Banelings should suicide into bio clumps (Marines first), not walk onto CC.
+    Banelings suicide into Marines / Hellions / Hellbats, then SCVs — not CC.
 
-    Prefers nearest preferred bio in focus radius; else ``fallback``.
+    Prefers combat bio/Hellion, then SCV/MULE, inside ``_BANELING_FOCUS_RADIUS``;
+    else ``fallback``.
     """
     pos = getattr(baneling, "position", None)
     if not isinstance(pos, Point2):
@@ -2348,7 +2826,7 @@ def prefer_baneling_target(
         epos = getattr(e, "position", None)
         if not isinstance(epos, Point2):
             continue
-        if float(pos.distance_to(epos)) > _FOCUS_PICK_RADIUS:
+        if float(pos.distance_to(epos)) > _BANELING_FOCUS_RADIUS:
             continue
         preferred.append(e)
     if not preferred:
@@ -2356,6 +2834,7 @@ def prefer_baneling_target(
     return min(
         preferred,
         key=lambda e: (
+            _baneling_prefer_tier(e),
             unit_vitality(e),
             float(pos.distance_to(e.position)),
         ),
@@ -2551,8 +3030,10 @@ def own_main_ramp_park_point(bot: Any) -> Optional[Point2]:
     """
     High-ground side of the ramp closest to our main.
 
-    Idle army parks here instead of on the hatch/mineral line so early
-    Zerglings do not block drone mining paths.
+    1-base idle army parks here instead of on the hatch/mineral line so
+    early Zerglings do not block drone mining paths. Prefer
+    ``own_army_park_point`` for home-guard / army buildup (natural front
+    once the expo exists).
     """
     home = _home_point(bot)
     start = getattr(bot, "start_location", None)
@@ -2579,6 +3060,92 @@ def own_main_ramp_park_point(bot: Any) -> Optional[Point2]:
         if isinstance(pt, Point2):
             return pt
     return home if isinstance(home, Point2) else anchor
+
+
+# How far past the natural hatch toward the enemy the Roach ball screens.
+_NATURAL_FRONT_PARK_DIST = 8.0
+
+
+def own_natural_position(bot: Any) -> Optional[Point2]:
+    """
+    Own natural Hatch position when a second base exists.
+
+    Picks the non-main townhall closest to the enemy (or farthest from start).
+    """
+    bases = own_base_positions(bot)
+    if len(bases) < 2:
+        return None
+    start = getattr(bot, "start_location", None)
+    if not isinstance(start, Point2):
+        start = bases[0]
+    non_main = [
+        p for p in bases if float(p.distance_to(start)) >= 10.0
+    ]
+    if not non_main:
+        return None
+    enemy = None
+    locs = getattr(bot, "enemy_start_locations", None) or []
+    if locs:
+        cand = locs[0]
+        if isinstance(cand, Point2):
+            enemy = cand
+        else:
+            try:
+                enemy = Point2((float(cand[0]), float(cand[1])))
+            except Exception:
+                enemy = None
+    if isinstance(enemy, Point2):
+        return min(non_main, key=lambda p: float(p.distance_to(enemy)))
+    return max(non_main, key=lambda p: float(p.distance_to(start)))
+
+
+def own_natural_front_park_point(bot: Any) -> Optional[Point2]:
+    """
+    Pad in front of our natural toward the enemy (L18 army buildup).
+
+    Screens the expo so a push hits Roaches before the Hatch. Never the
+    hatch↔minerals pad.
+    """
+    natural = own_natural_position(bot)
+    if not isinstance(natural, Point2):
+        return None
+    enemy = None
+    locs = getattr(bot, "enemy_start_locations", None) or []
+    if locs:
+        cand = locs[0]
+        if isinstance(cand, Point2):
+            enemy = cand
+        else:
+            try:
+                enemy = Point2((float(cand[0]), float(cand[1])))
+            except Exception:
+                enemy = None
+    if isinstance(enemy, Point2):
+        try:
+            return natural.towards(enemy, float(_NATURAL_FRONT_PARK_DIST))
+        except Exception:
+            return natural
+    start = getattr(bot, "start_location", None)
+    if isinstance(start, Point2):
+        try:
+            # Away from main toward the map edge opposite the main.
+            return natural.towards(start, -float(_NATURAL_FRONT_PARK_DIST))
+        except Exception:
+            return natural
+    return natural
+
+
+def own_army_park_point(bot: Any) -> Optional[Point2]:
+    """
+    Idle / home-guard rally: natural front when 2-base, else main ramp.
+
+    L18 Roach ball and contain rest use this so the natural is screened
+    during army buildup; 1-base still uses the main ramp (not minerals).
+    """
+    front = own_natural_front_park_point(bot)
+    if isinstance(front, Point2):
+        return front
+    return own_main_ramp_park_point(bot)
 
 
 def own_base_positions(bot: Any) -> List[Point2]:
@@ -2653,6 +3220,206 @@ def bases_under_attack(
     return enemies_threatening_bases(
         enemies, own_base_positions(bot), radius=radius
     )
+
+
+# L53: early 2-base drone militia when no fighting army exists.
+_DRONE_MILITIA_MIN_BASES = 2
+_DRONE_MILITIA_FORM_RADIUS = 6.0
+_DRONE_MILITIA_FORM_FRAC = 0.70
+_DRONE_MILITIA_MIN_FORMED = 6
+_DRONE_MILITIA_REMINE_GATHER_RADIUS = 10.0
+# Standing on the mineral line counts as "arrived" even if still > hatch radius
+# (Magannatha: move(hatch) left a drone next to minerals never gathering).
+_DRONE_MILITIA_MINERAL_TOUCH_RADIUS = 3.5
+
+
+def drone_militia_should_gather_now(
+    drone_pos: Point2,
+    remine_hatch: Point2,
+    *,
+    nearest_mineral_pos: Optional[Point2] = None,
+    hatch_radius: float = _DRONE_MILITIA_REMINE_GATHER_RADIUS,
+    mineral_touch: float = _DRONE_MILITIA_MINERAL_TOUCH_RADIUS,
+) -> bool:
+    """
+    True when a low-HP militia peel should ``gather`` instead of ``move``.
+
+    Arrive at the far hatch **or** already standing on a mineral patch —
+    never keep spamming ``move(hatch)`` while parked on the line.
+    """
+    if float(drone_pos.distance_to(remine_hatch)) <= float(hatch_radius):
+        return True
+    if nearest_mineral_pos is not None and float(
+        drone_pos.distance_to(nearest_mineral_pos)
+    ) <= float(mineral_touch):
+        return True
+    return False
+
+
+def own_combat_army_body_count(
+    *,
+    own_ling_count: int = 0,
+    own_roach_count: int = 0,
+    own_baneling_count: int = 0,
+    own_hydra_count: int = 0,
+) -> int:
+    """Ready fighting bodies (not Queens / OLs) for L53 militia gate."""
+    return (
+        int(own_ling_count or 0)
+        + int(own_roach_count or 0)
+        + int(own_baneling_count or 0)
+        + int(own_hydra_count or 0)
+    )
+
+
+def drone_militia_should_defend(
+    *,
+    under_threat: bool,
+    own_base_count: int,
+    own_combat_army_count: int,
+) -> bool:
+    """
+    L53: early 2-base home raid with **no** fighting army → pull all drones.
+
+    Queens alone do not block militia (they are always present early).
+    """
+    if not under_threat:
+        return False
+    if int(own_base_count) < int(_DRONE_MILITIA_MIN_BASES):
+        return False
+    return int(own_combat_army_count) <= 0
+
+
+def drone_militia_form_up_point(
+    threats: Sequence[Any],
+    bases: Sequence[Point2],
+) -> Optional[Point2]:
+    """Gather pad: own hatch closest to the raid cloud."""
+    if not bases:
+        return None
+    threat_pts = [
+        getattr(e, "position", None)
+        for e in threats
+        if isinstance(getattr(e, "position", None), Point2)
+    ]
+    if not threat_pts:
+        return bases[0]
+    cx = sum(float(p.x) for p in threat_pts) / len(threat_pts)
+    cy = sum(float(p.y) for p in threat_pts) / len(threat_pts)
+    cloud = Point2((cx, cy))
+    return min(bases, key=lambda b: float(b.distance_to(cloud)))
+
+
+def furthest_base_from_point(
+    bases: Sequence[Point2],
+    danger: Point2,
+) -> Optional[Point2]:
+    """Hatch farthest from the fight — low-HP drones remine here (L53)."""
+    if not bases or not isinstance(danger, Point2):
+        return None
+    return max(bases, key=lambda b: float(b.distance_to(danger)))
+
+
+def _iter_own_workers(bot: Any) -> List[Any]:
+    workers = list(getattr(bot, "workers", None) or [])
+    if workers:
+        return [w for w in workers if _is_worker(w)]
+    return [
+        u
+        for u in list(getattr(bot, "units", None) or [])
+        if _is_worker(u)
+    ]
+
+
+def _worker_is_building_drone(worker: Any) -> bool:
+    try:
+        from src.runtime.mining_controller import _worker_is_building
+
+        return bool(_worker_is_building(worker))
+    except Exception:
+        return False
+
+
+def _nearest_mineral_near(bot: Any, point: Point2) -> Optional[Any]:
+    minerals = list(getattr(bot, "mineral_field", None) or [])
+    best = None
+    best_d = float("inf")
+    for m in minerals:
+        pos = getattr(m, "position", None)
+        if not isinstance(pos, Point2):
+            continue
+        d = float(point.distance_to(pos))
+        if d < best_d:
+            best_d = d
+            best = m
+    return best
+
+
+def remine_all_workers_to_minerals(
+    bot: Any,
+    do: Any,
+    *,
+    workers: Optional[Sequence[Any]] = None,
+) -> int:
+    """
+    L53 end-of-raid: force every leftover drone onto minerals.
+
+    Clears idle ``move`` / attack leftovers so gas fill cannot leave the
+    mineral line empty (Magannatha ZvZ Rush militia wipe).
+    """
+    if do is None:
+        return 0
+    pool = list(workers) if workers is not None else _iter_own_workers(bot)
+    ordered = 0
+    for drone in pool:
+        if _worker_is_building_drone(drone):
+            continue
+        # G5: never interrupt gas cargo. Mineral cargo is already in the cycle.
+        # ``is True`` — MagicMock bots must not trip these branches in tests.
+        if getattr(drone, "is_carrying_vespene", False) is True:
+            continue
+        if getattr(drone, "is_carrying_minerals", False) is True:
+            continue
+        pos = getattr(drone, "position", None)
+        if not isinstance(pos, Point2):
+            continue
+        mineral = _nearest_mineral_near(bot, pos)
+        if mineral is None:
+            continue
+        try:
+            do(drone.gather(mineral))
+            ordered += 1
+        except Exception:
+            continue
+    return int(ordered)
+
+
+def drone_militia_eligible_on_bot(
+    bot: Any,
+    *,
+    army: Sequence[Any],
+    enemies: Optional[Sequence[Any]] = None,
+) -> Tuple[bool, List[Any], List[Point2]]:
+    """
+    Live bot gate for L53.
+
+    Returns ``(eligible, threats, bases)``. ``army`` must be non-worker combat
+    units already filtered by the caller.
+    """
+    bases = own_base_positions(bot)
+    if len(bases) < int(_DRONE_MILITIA_MIN_BASES):
+        return False, [], bases
+    if army:
+        return False, [], bases
+    hostiles = list(enemies) if enemies is not None else []
+    if not hostiles:
+        hostiles = list(getattr(bot, "enemy_units", None) or []) + list(
+            getattr(bot, "enemy_structures", None) or []
+        )
+    threats = bases_under_attack(bot, hostiles)
+    if not threats:
+        return False, [], bases
+    return True, list(threats), bases
 
 
 def _centroid(units: Sequence[Any]) -> Optional[Point2]:
@@ -3257,6 +4024,12 @@ class StubCombatController:
         self._fight_committed: bool = False
         self._commit_peel_streak: int = 0
         self._doomed_kite_streak: int = 0
+        # force_forward worker modes (L1 / L48): full mineral-line commit vs
+        # short poke → fall back. Cleared on tip/rest peel and form-up.
+        self._worker_full_commit: bool = False
+        self._short_harass_touched: bool = False
+        self._short_harass_retreating: bool = False
+        self._short_harass_poke_size: int = 0
         # After a failed wave: hold at home until a sized rebound wave is ready.
         self._holding_for_wave: bool = False
         self._wave_threat_count: int = 0
@@ -3293,11 +4066,50 @@ class StubCombatController:
         # Executor Baneling morph latch — skip attack until cocoon / timeout.
         self.baneling_morph_tags: Set[int] = set()
         self.baneling_morph_ability_ids: Set[int] = set()
+        # L51/L52: held outside sieged tanks; dive latch = no retreat.
+        self._tank_holding: bool = False
+        self._tank_dive_committed: bool = False
+        # L53: early 2-base drone militia (no army) — fight vs remine tags.
+        self._militia_active: bool = False
+        self._militia_committed: bool = False
+        self._militia_fight_tags: Set[int] = set()
+        self._militia_remine_tags: Set[int] = set()
 
     @property
     def all_in_active(self) -> bool:
         """True while the rebound all-in is committed (teacher keeps ATTACK)."""
         return bool(self._all_in)
+
+    @property
+    def militia_active(self) -> bool:
+        """True while L53 drone militia owns worker micro this frame."""
+        return bool(self._militia_active)
+
+    @property
+    def militia_fight_tags(self) -> Set[int]:
+        """Worker tags currently attacking / forming up (exclude from mining)."""
+        return set(self._militia_fight_tags)
+
+    @property
+    def militia_remine_tags(self) -> Set[int]:
+        """Low-HP workers sent to the far hatch to remine (L53)."""
+        return set(self._militia_remine_tags)
+
+    def _clear_drone_militia(
+        self,
+        bot: Any = None,
+        do: Any = None,
+    ) -> None:
+        was_active = bool(self._militia_active)
+        self._militia_active = False
+        self._militia_committed = False
+        self._militia_fight_tags.clear()
+        self._militia_remine_tags.clear()
+        # L53: when the raid ends (or army appears), send every leftover
+        # drone to minerals — do not leave fighters on attack/move while
+        # gas fill starves the mineral line.
+        if was_active and bot is not None and do is not None:
+            remine_all_workers_to_minerals(bot, do)
 
     def _update_enemy_main_cleared(
         self,
@@ -3365,6 +4177,60 @@ class StubCombatController:
         if isinstance(self._search_waypoint, Point2):
             return self._search_waypoint
         return fallback
+
+    def _assign_brood_lord_multiprong(
+        self,
+        pack: Sequence[Any],
+        enemies: Sequence[Any],
+        *,
+        fallback: Point2,
+    ) -> bool:
+        """
+        L36: split the all-in pack across live enemy townhalls.
+
+        Reuses mop wing assignment so sticky tags keep units on the same
+        prong. Returns True when at least two wings were assigned.
+        """
+        ths = [
+            e
+            for e in enemies
+            if _is_townhall(e) and isinstance(getattr(e, "position", None), Point2)
+        ]
+        if len(ths) < 2 or len(pack) < int(_MULTIPRONG_MIN_ARMY):
+            return False
+        # Prefer nearest townhalls first so leftover wings still hit something.
+        anchor = _centroid(pack) or fallback
+        ordered = sorted(
+            ths,
+            key=lambda t: float(t.position.distance_to(anchor)),
+        )
+        waypoints = [t.position for t in ordered]
+        sticky = list(self._mop_group_tags) if self._mop_group_tags else None
+        assigned = assign_mop_search_groups(
+            pack, waypoints, sticky_tags=sticky
+        )
+        if len(assigned) < 2:
+            return False
+        self._mop_group_waypoints = []
+        self._mop_group_tags = []
+        self._mop_march_by_tag = {}
+        for units, wp in assigned:
+            tags = {
+                int(u.tag)
+                for u in units
+                if getattr(u, "tag", None) is not None
+            }
+            self._mop_group_waypoints.append(wp)
+            self._mop_group_tags.append(tags)
+            if isinstance(wp, Point2):
+                for tid in tags:
+                    self._mop_march_by_tag[tid] = wp
+        self._search_waypoint = (
+            self._mop_group_waypoints[0]
+            if self._mop_group_waypoints
+            else None
+        )
+        return True
 
     def _hidden_base_march_point(
         self,
@@ -3704,26 +4570,128 @@ class StubCombatController:
         ``flood_expanded`` (L5/L25): FE natural flood — fight defending army
         instead of chewing the townhall while ignoring units.
 
-        Pool gate (L32): never leave with fewer than 6 divers (Lings +
-        Banelings); raise the floor to match visible enemy combatants.
+        Pool gate (L32): gather ≥6 divers (Lings + Banelings) in a **tight
+        clump** at the enemy-front staging pad before opening — never open on
+        map-total count or a string of bodies past the pad. Never trickle
+        1–2 across the map from the own ramp into SCVs / the FE. Raise the
+        floor when enemy combat is visible.
+
+        Worker commit (L1 / L48): with fewer than
+        ``_MIN_WORKER_COMMIT_COUNT`` (12) divers — including after Metabolic
+        Boost — only **short-poke** the mineral line (pull SCVs, kill lone
+        bio via L31) then fall back to staging and re-pool. Full SCV
+        deathball only once ≥12 are ready. Mid-fight continue-on-objective
+        after losses is reserved for a latched full commit — leftover 2–4
+        must not keep feeding the line.
         """
         ready = list(army)
         floor = force_forward_dive_floor(enemies)
-        if len(ready) < floor:
-            # Form up on the ramp — do not trickle 1–2 into SCVs / the FE.
+        staging = force_forward_staging_point(target, home)
+        # L32: prefer a tight pad clump; accept a looser arrival ring so
+        # pathing spreads (Magannatha) still open once ≥floor sit at the front.
+        # Never count map-total / home-ramp bodies as formed.
+        gathered = [
+            u for u in ready if _at_force_forward_form_up(u, staging)
+        ]
+        arrived = [
+            u
+            for u in ready
+            if _at_force_forward_form_up(
+                u, staging, radius=_FORCE_FORWARD_ARRIVAL_RADIUS
+            )
+        ]
+        formed_n = max(len(gathered), len(arrived))
+        on_objective = any(_near_objective(u, target) for u in ready)
+        full_commit_ready = force_forward_full_worker_commit(len(ready))
+        # Mid-fight deathball continue only for a latched FULL worker commit.
+        allow_mid_fight_continue = bool(self._worker_full_commit) and on_objective
+        wiped_below_floor = len(ready) < floor and not allow_mid_fight_continue
+        # Short poke finished → yank everyone back to the pad (L48).
+        short_retreat = bool(self._short_harass_retreating) and not full_commit_ready
+        # After a short poke, wait for reinforcements (or 12) before re-opening.
+        wait_for_more = (
+            not full_commit_ready
+            and self._short_harass_poke_size > 0
+            and not self._short_harass_retreating
+            and not self._fight_committed
+            and len(ready) <= int(self._short_harass_poke_size)
+        )
+        need_form_up = (
+            wiped_below_floor
+            or short_retreat
+            or wait_for_more
+            or (
+                formed_n < floor
+                and not self._fight_committed
+                and not allow_mid_fight_continue
+            )
+        )
+        # L32 under-fire: never soft-lock ``move(staging)`` while Marines /
+        # bio shoot the pack below a ramp (Torches HG). If we already have a
+        # dive-sized force, open even when the tight clump never forms on a
+        # bad pad. Still require ``len(ready) >= floor`` so 1–2 tips cannot
+        # skip form-up by tanking a shot.
+        form_up_threats = [
+            e
+            for e in enemies
+            if _is_enemy_combatant(e)
+            and not _is_worker(e)
+            and not _is_ling_runby_ignore(e)
+            and pack_can_hit_enemy(ready, e)
+        ]
+        under_form_up_fire = pack_under_enemy_fire(ready, form_up_threats)
+        if (
+            need_form_up
+            and under_form_up_fire
+            and len(ready) >= floor
+            and not wiped_below_floor
+            and not short_retreat
+            and not wait_for_more
+        ):
+            need_form_up = False
+        if need_form_up:
             self._holding_for_wave = True
             self._fight_committed = False
             self._retreating_tags.clear()
             self._reset_commit_latches()
-            rally = own_main_ramp_park_point(bot) or home
-            if do is not None and isinstance(rally, Point2):
+            if short_retreat and len(gathered) >= floor:
+                # Reformed after poke — clear retreat; keep poke_size so we
+                # wait for more bodies before the next short open (L48).
+                self._short_harass_retreating = False
+                self._short_harass_touched = False
+            elif wiped_below_floor and not on_objective:
+                self._clear_force_forward_worker_mode()
+            if do is not None and isinstance(staging, Point2):
                 for unit in ready:
-                    do(unit.move(rally))
+                    # Return fire while waiting for more — do not stand on
+                    # move under a Marine that already has us in range.
+                    if under_form_up_fire and form_up_threats:
+                        local = select_local_acquire_target(
+                            unit,
+                            form_up_threats,
+                            assigned=None,
+                            return_fire=True,
+                        )
+                        if local is not None and pack_under_enemy_fire(
+                            [unit], [local]
+                        ):
+                            self._order_attack(
+                                do,
+                                unit,
+                                local,
+                                enemies=enemies,
+                                point=staging,
+                            )
+                            continue
+                    do(unit.move(staging))
             return
 
         if flood_expanded:
             self._holding_for_wave = False
             self._fight_committed = True
+            self._worker_full_commit = True
+            self._short_harass_retreating = False
+            self._short_harass_touched = False
             self._apply_expanded_ling_flood(
                 bot,
                 army,
@@ -3743,6 +4711,14 @@ class StubCombatController:
         self._anchor_disengaging = False
         self._holding_for_wave = False
         self._fight_committed = True
+        if full_commit_ready or allow_mid_fight_continue:
+            # Opening at ≥12, or finishing a latched full commit after losses.
+            self._worker_full_commit = True
+            self._short_harass_retreating = False
+            self._short_harass_touched = False
+            self._short_harass_poke_size = 0
+        else:
+            self._worker_full_commit = False
 
         has_anti_melee = any(_is_ling_runby_ignore(e) for e in enemies)
         # Abort the dive when Zealot/Adept are already on the pack — keep
@@ -3791,6 +4767,12 @@ class StubCombatController:
             )
         ]
         if dive_combat:
+            # Split across combatants — never deathball one Marine with all
+            # Lings while peers are free (ZvT). Still no SCV peel (L31).
+            pack_ref = _centroid(army) or target
+            assigned = assign_combat_squads(
+                army, dive_combat, ref=pack_ref if isinstance(pack_ref, Point2) else None
+            )
             focus = select_squad_focus_target(
                 dive_combat, army, sticky_tag=self._focus_tag
             )
@@ -3802,10 +4784,11 @@ class StubCombatController:
                 unit_in_main = (
                     isinstance(upos, Point2) and _near_objective(unit, target)
                 )
+                mine = assigned.get(int(unit.tag)) if getattr(unit, "tag", None) else None
                 local = select_local_acquire_target(
                     unit,
                     dive_combat,
-                    assigned=focus,
+                    assigned=mine if mine is not None else focus,
                     return_fire=True,
                 )
                 if local is not None:
@@ -3813,24 +4796,28 @@ class StubCombatController:
                         do, unit, local, enemies=enemies, point=target
                     )
                     continue
-                if focus is not None and (
+                if mine is not None and (
                     unit_in_main
                     or (
                         isinstance(upos, Point2)
-                        and (d := _unit_distance(unit, focus)) is not None
+                        and (d := _unit_distance(unit, mine)) is not None
                         and d <= _FOCUS_PICK_RADIUS
                     )
                 ):
                     self._order_attack(
-                        do, unit, focus, enemies=enemies, point=target
+                        do, unit, mine, enemies=enemies, point=target
                     )
                     continue
                 if unit_in_main:
-                    # In the main fight — a-move into the combat ball, not SCVs.
+                    # In the main fight — a-move into own assigned foe / ball.
                     march = (
-                        getattr(focus, "position", None)
-                        if focus is not None
-                        else target
+                        getattr(mine, "position", None)
+                        if mine is not None
+                        else (
+                            getattr(focus, "position", None)
+                            if focus is not None
+                            else target
+                        )
                     )
                     self._order_attack(
                         do,
@@ -3838,6 +4825,18 @@ class StubCombatController:
                         None,
                         enemies=enemies,
                         point=march if isinstance(march, Point2) else target,
+                    )
+                    continue
+                # Approach the main — but never walk past a Marine already
+                # shooting this body (ramp soft-lock on ``move(main)``).
+                if pack_under_enemy_fire([unit], dive_combat):
+                    shoot = local if local is not None else mine
+                    if shoot is None:
+                        shoot = focus if focus is not None else (
+                            dive_combat[0] if dive_combat else None
+                        )
+                    self._order_attack(
+                        do, unit, shoot, enemies=enemies, point=target
                     )
                     continue
                 do(unit.move(target))
@@ -3863,10 +4862,31 @@ class StubCombatController:
         # With Zealots/Adepts on the field, only touch unguarded workers.
         workers = workers_safe if has_anti_melee else (workers_safe or workers_any)
 
+        # L48: below 12 divers — short poke only, then fall back to re-pool.
+        # Metabolic Boost does not unlock a full SCV commit early; speed just
+        # makes the short poke / deny cycle cleaner.
+        short_harass = not bool(self._worker_full_commit)
+        touched = False
+
+        # Spread across outer workers — never all Lings on one SCV.
+        pack_ref = _centroid(army) or target
+        worker_assigns = (
+            assign_worker_squads(
+                army,
+                workers,
+                ref=pack_ref if isinstance(pack_ref, Point2) else None,
+            )
+            if workers
+            else {}
+        )
+
         for unit in army:
             upos = getattr(unit, "position", None)
-            near_worker = None
-            if workers and isinstance(upos, Point2):
+            tag = getattr(unit, "tag", None)
+            near_worker = (
+                worker_assigns.get(int(tag)) if tag is not None else None
+            )
+            if near_worker is None and workers and isinstance(upos, Point2):
                 near_worker = min(
                     workers,
                     key=lambda w: float(
@@ -3896,6 +4916,7 @@ class StubCombatController:
                     self._order_attack(
                         do, unit, near_worker, enemies=enemies, point=target
                     )
+                    touched = True
                     continue
                 # In main, no safe worker: kite anti-melee or a-move the line.
                 if has_anti_melee and _is_fragile_melee(unit):
@@ -3908,11 +4929,28 @@ class StubCombatController:
                         do=do,
                     ):
                         continue
+                if short_harass:
+                    # No free worker — bounce out rather than a-move the line.
+                    if isinstance(staging, Point2):
+                        do(unit.move(staging))
+                    else:
+                        do(unit.move(flee_toward))
+                    touched = True
+                    continue
                 self._order_attack(
                     do, unit, None, enemies=enemies, point=target
                 )
                 continue
             do(unit.move(target))
+
+        if short_harass and (touched or self._short_harass_touched):
+            self._short_harass_touched = True
+            self._short_harass_poke_size = max(
+                int(self._short_harass_poke_size), len(ready)
+            )
+            # Hit once → fall back next frames and wait for more (L48).
+            self._short_harass_retreating = True
+            self._fight_committed = False
 
     def _avoid_zealots(
         self,
@@ -3983,6 +5021,121 @@ class StubCombatController:
         self._all_in = False
         self._all_in_engaged = False
         self._all_in_hopeless_streak = 0
+        # Tank dive uses all-in; clear hold when the latch ends.
+        self._tank_holding = False
+
+    def _begin_tank_dive(self) -> None:
+        """L51/L52: unsiege window → commit forever (no fragile peel)."""
+        self._tank_holding = False
+        self._tank_dive_committed = True
+        self._fragile_disengaging = False
+        self._fragile_advantage_streak = 0
+        self._anchor_disengaging = False
+        self._anchor_advantage_streak = 0
+        self._disengaging = False
+        self._holding_for_wave = False
+        self._begin_all_in()
+
+    def _apply_siege_tank_hold(
+        self,
+        ready: Sequence[Any],
+        enemies: Sequence[Any],
+        *,
+        do: Any,
+        home: Optional[Point2],
+        target: Optional[Point2],
+    ) -> None:
+        """
+        L51 + surround: park Lings/Banelings on a ring just outside siege
+        range. Optional surround spreads bodies around the tank centroid.
+        """
+        center = tank_army_centroid(enemies)
+        if center is None:
+            return
+        hold_r = sieged_tank_hold_radius(enemies)
+        if hold_r <= 0.0:
+            hold_r = _SIEGED_TANK_RANGE_FALLBACK + _TANK_HOLD_MARGIN
+        pack_c = _centroid(ready)
+        posts = tank_hold_ring_points(
+            center,
+            max(1, len(ready)),
+            radius=hold_r,
+            facing_from=pack_c if isinstance(pack_c, Point2) else home,
+        )
+        # Assign each unit to nearest free post (greedy) so surrounds stick.
+        remaining = list(range(len(posts)))
+        for unit in ready:
+            upos = getattr(unit, "position", None)
+            if not isinstance(upos, Point2) or not remaining:
+                dest = posts[0] if posts else center
+                do(unit.move(dest))
+                continue
+            best_i = min(
+                remaining,
+                key=lambda i: float(upos.distance_to(posts[i])),
+            )
+            remaining.remove(best_i)
+            dest = posts[best_i]
+            # Already outside and near post — stop micro-jitter.
+            if float(upos.distance_to(center)) >= hold_r - 0.4 and float(
+                upos.distance_to(dest)
+            ) <= 2.5:
+                continue
+            do(unit.move(dest))
+
+    def _try_siege_tank_fight(
+        self,
+        bot: Any,
+        ready: Sequence[Any],
+        enemies: Sequence[Any],
+        *,
+        target: Point2,
+        home: Optional[Point2],
+        do: Any,
+        defending_home: bool,
+        force_forward: bool,
+    ) -> bool:
+        """
+        L51/L52 Siege Tank micro for fragile (Ling/Bane) attack waves.
+
+        Returns True when this frame fully handled the army (caller returns).
+        """
+        if defending_home or force_forward:
+            return False
+        tanks = list_enemy_siege_tanks(enemies)
+        if not tanks and not self._tank_dive_committed and not self._tank_holding:
+            return False
+
+        # L52: once dived, stay on all-in even if tanks re-siege mid-fight.
+        if self._tank_dive_committed:
+            if not self._all_in:
+                self._begin_all_in()
+            self._apply_all_in(
+                bot, ready, enemies, target=target, home=home, do=do
+            )
+            return True
+
+        # L51: any sieged tank → hold outside range (surround ring).
+        if should_hold_vs_sieged_tanks(enemies, dive_committed=False):
+            self._tank_holding = True
+            self._fragile_disengaging = False
+            self._fragile_advantage_streak = 0
+            self._disengaging = False
+            self._holding_for_wave = False
+            self._apply_siege_tank_hold(
+                ready, enemies, do=do, home=home, target=target
+            )
+            return True
+
+        # Unsiege window (or mobile-only tank ball): commit the dive.
+        if tanks and tanks_unsieged_for_dive(enemies):
+            self._begin_tank_dive()
+            self._apply_all_in(
+                bot, ready, enemies, target=target, home=home, do=do
+            )
+            return True
+
+        return False
 
     @staticmethod
     def _order_attack(
@@ -4088,10 +5241,13 @@ class StubCombatController:
             # enemy is already in our base, fight immediately. Never ignore a
             # home raid just because ATTACK standing was cleared.
             enemies = self._iter_enemies(bot)
+            if self._try_drone_militia(bot, enemies=enemies, do=do, army=army):
+                return
             base_threats = filter_attackable_enemies(
                 bases_under_attack(bot, enemies), army
             )
             if base_threats and army:
+                self._clear_drone_militia(bot, do)
                 self._issue_home_defense_orders(
                     army,
                     base_threats,
@@ -4100,8 +5256,9 @@ class StubCombatController:
                     do=do,
                 )
                 return
-            # Park on the main ramp — not on the hatch/mineral line.
-            park = own_main_ramp_park_point(bot) or home
+            self._clear_drone_militia(bot, do)
+            # Park natural-front (2-base) or main ramp — never hatch/minerals.
+            park = own_army_park_point(bot) or home
             self._rally_army_home(bot, army, home=park, do=do)
             return
 
@@ -4113,7 +5270,14 @@ class StubCombatController:
         if not isinstance(target, Point2):
             target = Point2((float(target[0]), float(target[1])))
 
+        enemies_pre = self._iter_enemies(bot)
+        if self._try_drone_militia(
+            bot, enemies=enemies_pre, do=do, army=army
+        ):
+            return
+
         if not army:
+            self._clear_drone_militia(bot, do)
             self._retreating_tags.clear()
             self._reset_commit_latches()
             # An all-in ends when the army is dead; the next wave re-gates.
@@ -4126,6 +5290,9 @@ class StubCombatController:
             self._focus_tag = None
             self._harass_tag = None
             return
+
+        # Fighting army present — never keep a stale drone-militia latch.
+        self._clear_drone_militia(bot, do)
 
         live_tags = {int(u.tag) for u in army if getattr(u, "tag", None) is not None}
         self._retreating_tags &= live_tags
@@ -4226,7 +5393,7 @@ class StubCombatController:
                     ]
                     if combat_vis and is_heavily_outmatched(army, combat_vis):
                         rally = (
-                            own_main_ramp_park_point(bot)
+                            own_army_park_point(bot)
                             or home
                             or target
                         )
@@ -4234,21 +5401,28 @@ class StubCombatController:
                             for unit in army:
                                 do(unit.move(rally))
                         return
-            # Attack-gate / L19–L20 full push (engage_army=True): commit the
-            # whole Roach ball together — no tip-12 / advantage peel trickle.
-            if (
-                engage_flag is True
-                and not self._all_in
-                and rebound_has_roach_wave(army, min_roaches=_REBOUND_MIN_ARMY)
+            # Attack-gate full push (engage_army=True): commit the whole ball
+            # (Roach L19–L20, or Baneling L39/L45) — no tip / wave-hold peel
+            # that parked Banelings at home while only Lings marched.
+            if engage_flag is True and not self._all_in and (
+                rebound_has_roach_wave(army, min_roaches=_REBOUND_MIN_ARMY)
+                or rebound_has_bane_wave(
+                    army, bot, min_banelings=1, min_army=12
+                )
             ):
                 self._begin_all_in()
             if self._all_in:
                 # A ling-only remnant after Roaches/Banelings die is not an
                 # all-in — re-latch the crush hold so tip Lings stop diving.
-                still_tech = rebound_has_roach_wave(
-                    army, min_roaches=1
-                ) or rebound_has_bane_wave(
-                    army, bot, min_banelings=1, min_army=6
+                # Exception (L52): Siege Tank dive stays committed even as a
+                # thin Ling/Baneling pack — never peel once the unsiege dive
+                # latched.
+                still_tech = (
+                    self._tank_dive_committed
+                    or rebound_has_roach_wave(army, min_roaches=1)
+                    or rebound_has_bane_wave(
+                        army, bot, min_banelings=1, min_army=6
+                    )
                 )
                 if not still_tech:
                     self._end_all_in()
@@ -4292,6 +5466,19 @@ class StubCombatController:
             if not ready:
                 if not defending_home:
                     self._note_wave_collapse(enemies, army)
+                return
+
+            # L51/L52: hold outside sieged tanks; dive on unsiege with no retreat.
+            if self._try_siege_tank_fight(
+                bot,
+                ready,
+                enemies,
+                target=target,
+                home=home,
+                do=do,
+                defending_home=defending_home,
+                force_forward=force_forward,
+            ):
                 return
 
             # Track peak + detect collapsed first/follow-up waves so newborns
@@ -4716,9 +5903,9 @@ class StubCombatController:
                     )
                     harass = None
                 else:
-                    # force_forward dive OR full-army push (engage_army): keep
-                    # the objective on the enemy MAIN — do not let a visible
-                    # natural steal focus / mop expos first (L22).
+                    # force_forward dive: keep the objective on the enemy MAIN
+                    # (L1 worker dive — not L22 siege order). Full-army all-in
+                    # uses select_all_in_objective (L22 expos-first / L36 split).
                     # Exception (L24): once the main is cleared and buildings
                     # are already in vision, do not pin focus to a search pad
                     # — raze known structures before map sweep.
@@ -4970,14 +6157,21 @@ class StubCombatController:
             # An explicit DEFEND also ends a running all-in.
             self._end_all_in()
             enemies = self._iter_enemies(bot)
-            bases = own_base_positions(bot)
-            if isinstance(target, Point2) and not any(
-                float(target.distance_to(b)) <= 1.0 for b in bases
-            ):
-                bases = list(bases) + [target]
-            threats = enemies_threatening_bases(
-                enemies, bases, radius=_BASE_DEFEND_RADIUS
+            # Same contact bubble as L18 home-guard: natural-front park sits
+            # outside ``_BASE_DEFEND_RADIUS`` (10). Raiders chewing the park
+            # must not leave the army on per-frame ``move(target)``.
+            threats = self._home_guard_threats(
+                bot, army, enemies, home=home
             )
+            if isinstance(target, Point2):
+                extra = enemies_threatening_bases(
+                    enemies, [target], radius=_HOME_GUARD_CONTACT_RADIUS
+                )
+                if extra:
+                    seen = {id(e) for e in threats}
+                    threats = list(threats) + [
+                        e for e in extra if id(e) not in seen
+                    ]
             if not threats:
                 # Nothing in the bubble — hold the defend point.
                 self._retreating_tags.clear()
@@ -5007,18 +6201,27 @@ class StubCombatController:
         """
         Raiders the home-guard must fight.
 
-        Includes the hatchery bubble **and** enemies on the ramp / on top of
-        the guard — L18 park is often outside ``_BASE_DEFEND_RADIUS``.
+        Includes the hatchery bubble **and** enemies on the park pad / on top
+        of the guard — L18 natural-front / ramp park is often outside
+        ``_BASE_DEFEND_RADIUS``.
         """
         threats = list(bases_under_attack(bot, enemies))
         if threats:
             return threats
         anchors: List[Point2] = []
+        park = own_army_park_point(bot)
+        if isinstance(park, Point2):
+            anchors.append(park)
         ramp = own_main_ramp_park_point(bot)
-        if isinstance(ramp, Point2):
+        if isinstance(ramp, Point2) and (
+            not isinstance(park, Point2) or float(ramp.distance_to(park)) > 1.0
+        ):
             anchors.append(ramp)
         if isinstance(home, Point2):
             anchors.append(home)
+        natural = own_natural_position(bot)
+        if isinstance(natural, Point2):
+            anchors.append(natural)
         for u in home_guard:
             pos = getattr(u, "position", None)
             if isinstance(pos, Point2):
@@ -5037,7 +6240,8 @@ class StubCombatController:
         do: Any,
     ) -> None:
         """
-        L18 home-guard: park on own main ramp when safe; fight when raided.
+        L18 home-guard: park in front of own natural (or main ramp on 1-base)
+        when safe; fight when raided.
 
         Never issue only ``move`` while enemies are chewing the guard — that
         soft-locks Roaches so they never fire (replay 20261206_153626).
@@ -5047,19 +6251,170 @@ class StubCombatController:
         threats = self._home_guard_threats(
             bot, home_guard, enemies, home=home
         )
-        ramp = own_main_ramp_park_point(bot) or home
+        park = own_army_park_point(bot) or home
         if threats:
             self._issue_home_defense_orders(
                 home_guard,
                 threats,
-                fallback_target=ramp if isinstance(ramp, Point2) else home,
+                fallback_target=park if isinstance(park, Point2) else home,
                 home=home if isinstance(home, Point2) else None,
                 do=do,
             )
             return
-        if isinstance(ramp, Point2):
+        if isinstance(park, Point2):
             for unit in home_guard:
-                _issue_move_if_far(do, unit, ramp)
+                _issue_move_if_far(do, unit, park)
+
+    def _try_drone_militia(
+        self,
+        bot: Any,
+        *,
+        enemies: Sequence[Any],
+        do: Any,
+        army: Sequence[Any],
+    ) -> bool:
+        """
+        L53: if a 2-base home raid has no fighting army, pull all drones.
+
+        Returns True when militia handled the frame (caller must return).
+        """
+        ok, threats, bases = drone_militia_eligible_on_bot(
+            bot, army=army, enemies=enemies
+        )
+        if not ok:
+            if self._militia_active:
+                self._clear_drone_militia(bot, do)
+            return False
+        self._apply_drone_militia(
+            bot,
+            threats=threats,
+            bases=bases,
+            do=do,
+        )
+        return True
+
+    def _apply_drone_militia(
+        self,
+        bot: Any,
+        *,
+        threats: Sequence[Any],
+        bases: Sequence[Point2],
+        do: Any,
+    ) -> None:
+        """
+        L53 micro: form all healthy drones on one pad, then attack together.
+        Drones at ≤20% vitality peel to the hatch farthest from the fight and
+        remine there.
+        """
+        if do is None:
+            self._clear_drone_militia(bot, do)
+            return
+        drones = [
+            w
+            for w in _iter_own_workers(bot)
+            if not _worker_is_building_drone(w)
+        ]
+        if not drones or not threats:
+            self._clear_drone_militia(bot, do)
+            return
+
+        form_pt = drone_militia_form_up_point(threats, bases)
+        if form_pt is None:
+            self._clear_drone_militia(bot, do)
+            return
+        threat_cen = _centroid(threats) or form_pt
+        remine_hatch = furthest_base_from_point(bases, threat_cen) or form_pt
+
+        fight_tags: Set[int] = set()
+        remine_tags: Set[int] = set()
+        fighters: List[Any] = []
+        for drone in drones:
+            tag = getattr(drone, "tag", None)
+            if tag is None:
+                continue
+            tid = int(tag)
+            if unit_vitality_frac(drone) <= float(RETREAT_HP_FRAC):
+                remine_tags.add(tid)
+                # Peel to the far hatch; gather once close enough — or if
+                # already on a mineral patch (do not leave move-idle on the
+                # line). Prefer the patch nearest the drone, not the hatch
+                # centroid (that sent drones back toward the raid).
+                dpos = getattr(drone, "position", None)
+                if isinstance(dpos, Point2):
+                    mineral = _nearest_mineral_near(bot, dpos)
+                    mpos = getattr(mineral, "position", None) if mineral else None
+                    if not isinstance(mpos, Point2):
+                        mpos = None
+                    already_mining = (
+                        getattr(drone, "is_gathering", False) is True
+                        and getattr(drone, "is_carrying_vespene", False)
+                        is not True
+                    )
+                    if already_mining:
+                        continue
+                    if drone_militia_should_gather_now(
+                        dpos, remine_hatch, nearest_mineral_pos=mpos
+                    ):
+                        if mineral is not None:
+                            try:
+                                do(drone.gather(mineral))
+                                continue
+                            except Exception:
+                                pass
+                        # At the hatch but no mineral obs — do not spam move.
+                        continue
+                do(drone.move(remine_hatch))
+                continue
+            fight_tags.add(tid)
+            fighters.append(drone)
+
+        self._militia_active = True
+        self._militia_fight_tags = fight_tags
+        self._militia_remine_tags = remine_tags
+        if not fighters:
+            return
+
+        formed = 0
+        for u in fighters:
+            pos = getattr(u, "position", None)
+            if isinstance(pos, Point2) and float(pos.distance_to(form_pt)) <= float(
+                _DRONE_MILITIA_FORM_RADIUS
+            ):
+                formed += 1
+        ready_frac = formed / max(1, len(fighters))
+        if (
+            self._militia_committed
+            or formed >= len(fighters)
+            or (
+                formed >= int(_DRONE_MILITIA_MIN_FORMED)
+                and ready_frac >= float(_DRONE_MILITIA_FORM_FRAC)
+            )
+        ):
+            self._militia_committed = True
+            # All healthy drones attack the same raid focus — no trickle.
+            focus = select_squad_focus_target(
+                threats, fighters, sticky_tag=self._focus_tag
+            )
+            focus_tag = getattr(focus, "tag", None) if focus is not None else None
+            self._focus_tag = int(focus_tag) if focus_tag is not None else None
+            for unit in fighters:
+                local = select_local_acquire_target(
+                    unit, threats, assigned=focus
+                )
+                wanted = local if local is not None else focus
+                self._order_attack(
+                    do,
+                    unit,
+                    wanted,
+                    enemies=threats,
+                    point=form_pt,
+                )
+            return
+
+        # Form up first — everyone moves to the same pad, then commits.
+        self._militia_committed = False
+        for unit in fighters:
+            do(unit.move(form_pt))
 
     def _issue_home_defense_orders(
         self,
@@ -5075,7 +6430,9 @@ class StubCombatController:
 
         Used from ATTACK (defending_home), DEFEND, and the no-standing-combat
         wait (roach rebound) so a home raid is never ignored. Ranged bodies
-        still stutter-step on cooldown (same kite as the ATTACK path).
+        stutter-step on cooldown vs combatants (**L55**) — same kite as the
+        ATTACK path. Soft-lock was forever ``move`` to the park with no
+        attack; short ~3-tile CD retreat is intentional micro.
         """
         if do is None or not army or not threats:
             return
@@ -5092,14 +6449,18 @@ class StubCombatController:
         self._focus_tag = int(focus_tag) if focus_tag is not None else None
         self._harass_tag = None
         self._fight_committed = focus is not None
-        kite_home = home if isinstance(home, Point2) else fallback_target
+        home_pt = home if isinstance(home, Point2) else None
+        if home_pt is None and isinstance(fallback_target, Point2):
+            home_pt = fallback_target
         for unit in army:
             local = select_local_acquire_target(unit, threats, assigned=focus)
             # Per-unit gate: in a mixed army the focus may be a flyer only the
             # Hydras can hit — Roaches take a ground raider or hold the point.
             wanted = local if local is not None else focus
+            # L55: fire → step ~3 back while cooling vs combatants; shoot when
+            # ready. Never park-move soft-lock (L18); never kite vs buildings.
             if is_ranged_stutter_unit(unit):
-                dest = self._stutter_step_dest(unit, threats, kite_home)
+                dest = self._stutter_step_dest(unit, threats, home_pt)
                 if dest is not None:
                     do(unit.move(dest))
                     continue
@@ -5120,11 +6481,15 @@ class StubCombatController:
         """
         Where a ranged unit steps while its weapon cools, or ``None`` to shoot.
 
-        Only enemies this unit can actually shoot trigger the dance: stepping
-        back from a Broodlord after every hit on a Hatchery just halves the
-        siege damage — it is not a target and cannot be out-ranged.
+        **L55:** only hit-able **combatants** (army / bunker) trigger the
+        dance — never kite off a Hatchery / Nexus / pylon chew. Unhittable
+        air (Broodlord vs Roach) is also ignored so siege DPS is not halved.
         """
-        foes = [e for e in local_enemies if unit_can_hit_enemy(unit, e)]
+        foes = [
+            e
+            for e in local_enemies
+            if _is_enemy_combatant(e) and unit_can_hit_enemy(unit, e)
+        ]
         if not foes or not unit_near_kite_range(unit, foes):
             return None
         unit_tag = getattr(unit, "tag", None)
@@ -5144,7 +6509,7 @@ class StubCombatController:
         return select_kite_retreat_point(
             unit.position,
             home=home if isinstance(home, Point2) else None,
-            threats=local_enemies,
+            threats=foes,
         )
 
     def _apply_all_in(
@@ -5220,10 +6585,19 @@ class StubCombatController:
                     guards.append(u)
             if guards:
                 raid_focus = select_squad_focus_target(base_threats, guards)
+                guard_home = home if isinstance(home, Point2) else None
                 for unit in guards:
                     local = select_local_acquire_target(
                         unit, base_threats, assigned=raid_focus
                     )
+                    # L55: home-guard all-in also stutter-steps vs combatants.
+                    if is_ranged_stutter_unit(unit):
+                        dest = self._stutter_step_dest(
+                            unit, base_threats, guard_home
+                        )
+                        if dest is not None:
+                            do(unit.move(dest))
+                            continue
                     self._order_attack(
                         do,
                         unit,
@@ -5238,11 +6612,15 @@ class StubCombatController:
                 return
 
         # Truly hopeless (sustained) is the only way out besides dying.
-        if all_in_is_hopeless(pack, enemies):
+        # L52: once we dove on unsieged tanks, never peel — finish the fight.
+        if not self._tank_dive_committed and all_in_is_hopeless(pack, enemies):
             self._all_in_hopeless_streak += 1
         else:
             self._all_in_hopeless_streak = 0
-        if self._all_in_hopeless_streak >= _COMMIT_PEEL_FRAMES:
+        if (
+            not self._tank_dive_committed
+            and self._all_in_hopeless_streak >= _COMMIT_PEEL_FRAMES
+        ):
             self._end_all_in()
             self._note_wave_collapse(enemies, pack)
             rally = home if home is not None else target
@@ -5259,11 +6637,21 @@ class StubCombatController:
         self._advantage_streak = 0
 
         self._update_enemy_main_cleared(bot, enemies, pack)
-        # PUSH_MAIN target is the enemy start — raze main before expos (L22).
-        # After main is gone: known buildings first (L24), else mop pads /
+        # L33: Broodlings never become the all-in siege focus / return-fire
+        # pull mid-map — temporary air-summon trash while bases burn.
+        siege_enemies = [e for e in enemies if not _is_broodling(e)]
+        claws = bot_has_upgrade(bot, UpgradeId.TUNNELINGCLAWS)
+        multiprong = ground_only_brood_lord_multiprong(
+            siege_enemies, pack, claws=claws
+        )
+        air_block = unhittable_air_near_pack(siege_enemies, pack)
+
+        # PUSH_MAIN target is the enemy start — used to tell main vs expo
+        # (L22 prefers known expos over main for the single ball). After
+        # townhalls fall: known buildings first (L24), else mop pads /
         # gaps (L23). Never pin main_obj to a search pad while structures
         # are already detected — that skipped them for empty-pad sweeps.
-        known_buildings = self._visible_enemy_buildings(enemies, pack)
+        known_buildings = self._visible_enemy_buildings(siege_enemies, pack)
         mopping = bool(self.enemy_main_cleared and not known_buildings)
         if self.enemy_main_cleared and known_buildings:
             # Pause pad search while razing detected buildings (L24).
@@ -5273,17 +6661,19 @@ class StubCombatController:
             if (mopping or (self.enemy_main_cleared and known_buildings))
             else (target if isinstance(target, Point2) else None)
         )
+        # L36/L37: Spore-first only under Brood Lord multiprong.
         focus = select_all_in_objective(
-            enemies,
+            siege_enemies,
             pack,
             sticky_tag=self._focus_tag,
             objective=main_obj,
+            prefer_spores=multiprong,
         )
         if focus is None:
             # No building known yet (fog / still marching): fight what is in
             # the way, exactly like a normal attack wave would.
             focus = select_objective_focus(
-                enemies,
+                siege_enemies,
                 pack,
                 sticky_tag=self._focus_tag,
                 home=home,
@@ -5303,15 +6693,35 @@ class StubCombatController:
             # Main cleared, fog hides other bases — multi-wing mop (L23).
             fb = target if isinstance(target, Point2) else Point2((0.0, 0.0))
             march = self._hidden_base_march_point(
-                bot, pack, enemies, fallback=fb
+                bot, pack, siege_enemies, fallback=fb
             )
 
-        if mopping:
-            # Empty-map mop: never freeze the ball for cohesion — wings fan
-            # out across pads / gaps (L23).
+        # L36: split packs onto live enemy townhalls (reuse mop wing assign).
+        split_active = False
+        if multiprong and not mopping:
+            split_active = self._assign_brood_lord_multiprong(
+                pack, siege_enemies, fallback=march
+            )
+            if split_active:
+                self._all_in_engaged = True
+
+        # L35: surface flank around unhittable air when still marching to base.
+        if air_block and isinstance(march, Point2) and not mopping:
+            origin = _centroid(pack)
+            if origin is not None:
+                flank = flank_point_around_air(origin, march, air_block)
+                if isinstance(flank, Point2):
+                    march = flank
+
+        if mopping or split_active:
+            # Empty-map mop / multiprong: never freeze the ball for cohesion.
             self._all_in_engaged = True
         elif not self._all_in_engaged:
-            if front_units_in_contact(pack, enemies, toward=march):
+            if front_units_in_contact(pack, siege_enemies, toward=march):
+                self._all_in_engaged = True
+            elif air_block:
+                # L34: unhittable air mid-map must not freeze the march for
+                # cohesion — keep closing on the base objective.
                 self._all_in_engaged = True
             elif not pack_is_clustered(pack):
                 # Still marching and the ball stretched (Lings outrun
@@ -5322,18 +6732,73 @@ class StubCombatController:
                         do(unit.move(form))
                     return
 
-        local_enemies = local_enemy_combatants(enemies, pack)
+        # L35/L38: burrow-move Roaches past air only when no detector near path.
+        pack_cen = _centroid(pack)
+        detector_blocks_burrow = False
+        if isinstance(march, Point2) and enemy_detector_near(march, siege_enemies):
+            detector_blocks_burrow = True
+        elif isinstance(pack_cen, Point2) and enemy_detector_near(
+            pack_cen, siege_enemies
+        ):
+            detector_blocks_burrow = True
+        burrow_past_air = bool(
+            air_block
+            and claws
+            and not mopping
+            and isinstance(march, Point2)
+            and not detector_blocks_burrow
+        )
+
+        local_enemies = local_enemy_combatants(siege_enemies, pack)
         for unit in pack:
+            unit_march = (
+                self._mop_march_for(unit, march)
+                if (mopping or split_active)
+                else march
+            )
+            if burrow_past_air and is_roach_unit(unit):
+                # Slip past the air cloud burrowed (L35); surface once close
+                # to the wing objective (do not use cohesion-engaged latch).
+                near_obj = False
+                try:
+                    near_obj = float(unit.distance_to(unit_march)) <= 6.0
+                except (TypeError, ValueError):
+                    near_obj = False
+                if near_obj:
+                    if is_burrowed_roach(unit):
+                        do(unit(_BURROW_UP_ROACH))
+                else:
+                    if not is_burrowed_roach(unit):
+                        do(unit(_BURROW_DOWN_ROACH))
+                    do(unit.move(unit_march))
+                    continue
+            elif is_burrowed_roach(unit) and not burrow_past_air:
+                # Surface once the air path no longer needs burrow transit.
+                do(unit(_BURROW_UP_ROACH))
+
             unit_target = focus
             if _is_baneling(unit):
                 unit_target = prefer_baneling_target(
-                    enemies, unit, fallback=focus
+                    siege_enemies, unit, fallback=focus
                 )
+            # Per-prong Spore focus under multiprong (L37).
+            if multiprong and split_active and isinstance(unit_march, Point2):
+                wing = [
+                    u
+                    for u in pack
+                    if self._mop_march_for(u, march) == unit_march
+                ] or [unit]
+                wing_focus = select_all_in_objective(
+                    siege_enemies,
+                    wing,
+                    sticky_tag=None,
+                    objective=unit_march,
+                    prefer_spores=True,
+                )
+                if wing_focus is not None:
+                    unit_target = wing_focus
             local = select_local_acquire_target(
-                unit, enemies, assigned=unit_target, return_fire=True
-            )
-            unit_march = (
-                self._mop_march_for(unit, march) if mopping else march
+                unit, siege_enemies, assigned=unit_target, return_fire=True
             )
             if is_ranged_stutter_unit(unit):
                 dest = self._stutter_step_dest(unit, local_enemies, home)
@@ -5344,7 +6809,7 @@ class StubCombatController:
                 do,
                 unit,
                 local if local is not None else unit_target,
-                enemies=enemies,
+                enemies=siege_enemies,
                 point=unit_march,
             )
 
@@ -5382,6 +6847,13 @@ class StubCombatController:
 
         self._end_all_in()
         self._cmd_engage_army = False
+        # Tip/rest peel must clear force_forward commit — otherwise a later
+        # flood / worker-pressure reuses `_fight_committed` and trickles the
+        # leftover tip-2 into the enemy (L32).
+        self._fight_committed = False
+        self._holding_for_wave = False
+        self._commit_peel_streak = 0
+        self._clear_force_forward_worker_mode()
 
         combatants = [e for e in enemies if _is_enemy_combatant(e)]
         keep_out = tip_keep_out_radius(
@@ -5440,26 +6912,26 @@ class StubCombatController:
                 )
         else:
             park = (
-                own_main_ramp_park_point(bot)
+                own_army_park_point(bot)
                 or hold_pos
                 or home
                 or target
             )
-        # L18: ling run-by is Zergling-only. Roaches (etc.) stay home — park on
-        # the ramp when safe, but fight a home raid (move soft-lock used to
-        # leave them walking while Adepts killed them).
+        # L18: tip/rest detachments are Zergling-only whenever Roaches (etc.)
+        # are present — including unprotected-expo tip-12 (``rest_forward``
+        # false). Sending the Roach ball as tip soft-locked them on move and
+        # delayed the upgrade attack gate (L20).
         runby_army = list(army)
-        if rest_forward:
+        home_guard = [u for u in army if not _is_zergling_unit(u)]
+        if home_guard:
             runby_army = [u for u in army if _is_zergling_unit(u)]
-            home_guard = [u for u in army if not _is_zergling_unit(u)]
-            if home_guard:
-                self._park_or_defend_home_guard(
-                    bot,
-                    home_guard,
-                    enemies=enemies,
-                    home=home,
-                    do=do,
-                )
+            self._park_or_defend_home_guard(
+                bot,
+                home_guard,
+                enemies=enemies,
+                home=home,
+                do=do,
+            )
 
         tip = select_expo_watch_tip(
             runby_army,
@@ -5498,8 +6970,81 @@ class StubCombatController:
             )
 
         # Rest body orders.
+        # L17: when the enemy has left toward us and the rest→main path is
+        # clear, **dive the empty base first**. Flee-from-threats used to win
+        # whenever the leaving ball brushed the rest park — lings near the
+        # enemy base kited the attack wave and never hit the mineral line.
         if rest:
-            if threats_on_rest and should_surround_lone_melee(
+            dive_ok = False
+            dive_anchor: Optional[Point2] = None
+            if rest_forward:
+                from src.teacher.runby_geometry import (
+                    enemy_runby_move_out_confirmed,
+                    runby_worker_dive_clear,
+                )
+
+                _MIN_REST_WORKER_DIVE = 4
+                dive_anchor = enemy_start or target or park
+                dive_origin = (
+                    park if isinstance(park, Point2) else rest_cen
+                )
+                move_out = (
+                    isinstance(home, Point2)
+                    and isinstance(enemy_start, Point2)
+                    and enemy_runby_move_out_confirmed(
+                        combatants,
+                        enemy_start,
+                        home,
+                        # Tip target is the enemy natural when known.
+                        natural=target if isinstance(target, Point2) else None,
+                    )
+                )
+                dive_ok = (
+                    move_out
+                    and len(rest) >= _MIN_REST_WORKER_DIVE
+                    and isinstance(dive_origin, Point2)
+                    and isinstance(dive_anchor, Point2)
+                    and runby_worker_dive_clear(
+                        dive_origin, dive_anchor, combatants
+                    )
+                )
+
+            if dive_ok and isinstance(dive_anchor, Point2):
+                safe = isolated_enemy_workers(
+                    enemies, combatants=combatants
+                )
+                if not safe:
+                    safe = [
+                        e
+                        for e in enemies
+                        if _is_worker(e)
+                        and isinstance(getattr(e, "position", None), Point2)
+                        and float(e.position.distance_to(dive_anchor)) <= 18.0
+                    ]
+                if safe:
+                    focus = min(
+                        safe,
+                        key=lambda w: float(
+                            getattr(w, "position", dive_anchor).distance_to(
+                                dive_anchor
+                            )
+                        ),
+                    )
+                    for unit in rest:
+                        if unit_can_hit_enemy(unit, focus):
+                            do(unit.attack(focus))
+                        else:
+                            wp = getattr(focus, "position", None)
+                            do(
+                                unit.attack(
+                                    wp if isinstance(wp, Point2) else focus
+                                )
+                            )
+                else:
+                    # Move-out confirmed, path clear, FoW OK → run-by the main.
+                    for unit in rest:
+                        do(unit.attack(dive_anchor))
+            elif threats_on_rest and should_surround_lone_melee(
                 rest, threats_on_rest
             ):
                 focus = threats_on_rest[0]
@@ -5521,78 +7066,10 @@ class StubCombatController:
                         step=_EXPO_WATCH_FLEE_STEP,
                     )
                     do(unit.move(flee))
-            elif rest_forward:
-                # Owner run-by: park near main off the leave path until
-                # **move-out is confirmed**, then dive workers / attack-move
-                # main. Never re-enter a held main (that wiped the pack).
-                from src.teacher.runby_geometry import (
-                    enemy_runby_move_out_confirmed,
-                    runby_worker_dive_clear,
-                )
-
-                _MIN_REST_WORKER_DIVE = 4
-                anchor = enemy_start or target or park
-                dive_origin = (
-                    park if isinstance(park, Point2) else rest_cen
-                )
-                move_out = (
-                    isinstance(home, Point2)
-                    and isinstance(enemy_start, Point2)
-                    and enemy_runby_move_out_confirmed(
-                        combatants,
-                        enemy_start,
-                        home,
-                        # Tip target is the enemy natural when known.
-                        natural=target if isinstance(target, Point2) else None,
-                    )
-                )
-                dive_ok = (
-                    move_out
-                    and len(rest) >= _MIN_REST_WORKER_DIVE
-                    and isinstance(dive_origin, Point2)
-                    and isinstance(anchor, Point2)
-                    and runby_worker_dive_clear(
-                        dive_origin, anchor, combatants
-                    )
-                )
-                safe = (
-                    isolated_enemy_workers(enemies, combatants=combatants)
-                    if dive_ok
-                    else []
-                )
-                if dive_ok and not safe and anchor is not None:
-                    safe = [
-                        e
-                        for e in enemies
-                        if _is_worker(e)
-                        and isinstance(getattr(e, "position", None), Point2)
-                        and float(e.position.distance_to(anchor)) <= 18.0
-                    ]
-                if dive_ok and safe and anchor is not None:
-                    focus = min(
-                        safe,
-                        key=lambda w: float(
-                            getattr(w, "position", anchor).distance_to(anchor)
-                        ),
-                    )
-                    for unit in rest:
-                        if unit_can_hit_enemy(unit, focus):
-                            do(unit.attack(focus))
-                        else:
-                            wp = getattr(focus, "position", None)
-                            do(
-                                unit.attack(
-                                    wp if isinstance(wp, Point2) else focus
-                                )
-                            )
-                elif dive_ok and anchor is not None:
-                    # Move-out confirmed, path clear, FoW OK → run-by the main.
-                    for unit in rest:
-                        do(unit.attack(anchor))
-                elif isinstance(park, Point2):
-                    # Waiting for move-out / dive blocked: stay at near-main park.
-                    for unit in rest:
-                        _issue_move_if_far(do, unit, park)
+            elif rest_forward and isinstance(park, Point2):
+                # Waiting for move-out / dive blocked: stay at near-main park.
+                for unit in rest:
+                    _issue_move_if_far(do, unit, park)
             elif isinstance(park, Point2):
                 for unit in rest:
                     _issue_move_if_far(do, unit, park)
@@ -5760,7 +7237,7 @@ class StubCombatController:
         do: Any,
     ) -> None:
         """
-        Pull the army to a home rally (main ramp when idle) with no ATTACK.
+        Pull the army to a home rally (natural front / main ramp) with no ATTACK.
 
         Used before the timing attack leaves and after a ling wipe while
         waiting for a rebound — leftover Lings must not trickle across the
@@ -5781,11 +7258,18 @@ class StubCombatController:
             self._holding_for_wave = True
         rally = home
         if rally is None:
-            rally = own_main_ramp_park_point(bot) or _home_point(bot)
+            rally = own_army_park_point(bot) or _home_point(bot)
         if do is None or rally is None:
             return
         for unit in army:
             do(unit.move(rally))
+
+    def _clear_force_forward_worker_mode(self) -> None:
+        """Drop full-commit / short-poke latches (L32 peel, wipe, form-up)."""
+        self._worker_full_commit = False
+        self._short_harass_touched = False
+        self._short_harass_retreating = False
+        self._short_harass_poke_size = 0
 
     def _reset_commit_latches(self) -> None:
         self._anchor_disengaging = False
@@ -5796,6 +7280,11 @@ class StubCombatController:
         self._advantage_streak = 0
         self._fight_committed = False
         self._commit_peel_streak = 0
+        # Home defense / mode change drops tank hold; keep dive latch only
+        # while all-in is still active (cleared with `_end_all_in`).
+        self._tank_holding = False
+        if not self._all_in:
+            self._tank_dive_committed = False
 
     def _latch_role_commit(
         self,

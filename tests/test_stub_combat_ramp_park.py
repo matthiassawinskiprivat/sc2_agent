@@ -1,4 +1,4 @@
-"""Idle army parks on the main ramp, not on the hatch/mineral line."""
+"""Idle army parks on the main ramp (1-base) or natural front (2-base)."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -8,7 +8,9 @@ from sc2.position import Point2
 
 from src.runtime.stub_combat_controller import (
     StubCombatController,
+    own_army_park_point,
     own_main_ramp_park_point,
+    own_natural_front_park_point,
 )
 
 
@@ -97,6 +99,67 @@ def test_idle_lings_move_to_ramp_not_hatch():
     dest = ling.move.call_args[0][0]
     assert dest == ramp_top
     assert dest != hatch
+
+
+def test_own_army_park_uses_natural_front_when_two_bases():
+    """L18: 2-base army buildup screens the natural, not the main ramp."""
+    hatch = Point2((20.0, 20.0))
+    natural = Point2((45.0, 35.0))
+    enemy = Point2((100.0, 100.0))
+    ramp_top = Point2((28.0, 24.0))
+    th_main = SimpleNamespace(position=hatch, tag=100)
+    th_nat = SimpleNamespace(position=natural, tag=101)
+    townhalls = MagicMock()
+    townhalls.exists = True
+    townhalls.first = th_main
+    townhalls.__iter__ = lambda self: iter([th_main, th_nat])
+    bot = SimpleNamespace(
+        start_location=hatch,
+        enemy_start_locations=[enemy],
+        townhalls=townhalls,
+        game_info=SimpleNamespace(
+            map_ramps=[
+                SimpleNamespace(
+                    top_center=ramp_top,
+                    bottom_center=Point2((32.0, 28.0)),
+                    barracks_in_middle=None,
+                )
+            ]
+        ),
+    )
+    front = own_natural_front_park_point(bot)
+    park = own_army_park_point(bot)
+    assert front is not None
+    assert park == front
+    assert float(park.distance_to(natural)) >= 7.0
+    assert float(park.distance_to(natural)) <= 9.0
+    assert float(park.distance_to(ramp_top)) > 5.0
+    assert float(park.distance_to(enemy)) < float(natural.distance_to(enemy))
+
+
+def test_own_army_park_falls_back_to_ramp_on_one_base():
+    hatch = Point2((20.0, 20.0))
+    ramp_top = Point2((28.0, 24.0))
+    th = SimpleNamespace(position=hatch, tag=100)
+    townhalls = MagicMock()
+    townhalls.exists = True
+    townhalls.first = th
+    townhalls.__iter__ = lambda self: iter([th])
+    bot = SimpleNamespace(
+        start_location=hatch,
+        enemy_start_locations=[Point2((100.0, 100.0))],
+        townhalls=townhalls,
+        game_info=SimpleNamespace(
+            map_ramps=[
+                SimpleNamespace(
+                    top_center=ramp_top,
+                    bottom_center=Point2((32.0, 28.0)),
+                    barracks_in_middle=None,
+                )
+            ]
+        ),
+    )
+    assert own_army_park_point(bot) == ramp_top
 
 
 def test_expo_watch_rest_ignores_hatch_hold_pos():

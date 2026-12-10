@@ -19,10 +19,12 @@ from src.runtime.mining_controller import (
     _gas_worker_quota,
     _hatch_anchor,
     _iter_townhalls,
-    _local_minerals,
+    _min_distance_to_bases,
     _order_target_tag,
     _worker_is_building,
     evacuate_workers_from_enemies,
+    mining_assignment_minerals,
+    sort_distant_minerals_by_base_proximity,
 )
 
 if TYPE_CHECKING:
@@ -36,7 +38,8 @@ BOOST_DIST_SQ_MIN = 0.5625
 BOOST_DIST_SQ_MAX = 4.0
 WORKER_RADIUS = 0.375
 MAX_WORKERS_PER_PATCH = 2
-# Soft mineral saturation per hatch (≈ 8 patches × 2). Gas is separate.
+# Fallback mineral saturation per hatch when patch count is unknown (8×2).
+# Real caps use ``patches_at_base * MAX_WORKERS_PER_PATCH`` (E2).
 MAX_MINERAL_WORKERS_PER_BASE = 16
 BASE_MINERAL_RADIUS = 15.0
 
@@ -88,12 +91,29 @@ class SpeedMiningController(MiningController):
         self._gas_workers: Set[int] = set()
         # Sticky tag -> consecutive steps missing from bot.workers.
         self._gas_missing_steps: Dict[int, int] = {}
+        # Per-step local patch→hatch map and seat caps (for late assign).
+        self._step_patch_to_th: Dict[int, "Unit"] = {}
+        self._step_seat_caps: Dict[int, int] = {}
+        # Distant (long-distance) patch tags — plain gather, no speed boost.
+        self._step_distant_tags: Set[int] = set()
+        self._step_townhalls: List["Unit"] = []
 
     def clear(self) -> None:
         self._worker_to_patch.clear()
         self._patch_to_workers.clear()
         self._gas_workers.clear()
+        self._step_patch_to_th.clear()
+        self._step_seat_caps.clear()
+        self._step_distant_tags.clear()
+        self._step_townhalls.clear()
         self._gas_missing_steps.clear()
+
+    def _minerals_for_late_assign(self, bot: "BotAI") -> List["Unit"]:
+        """Local always; distant only if this step already opened phase-2 LD."""
+        local_m, distant_m = mining_assignment_minerals(bot)
+        if not self._step_distant_tags:
+            return list(local_m)
+        return list(local_m) + list(distant_m)
 
     async def step(self, bot: "BotAI", worker_tags: Set[int]) -> None:
         # Always include sticky gas drones even if they were filtered out of
@@ -109,7 +129,18 @@ class SpeedMiningController(MiningController):
         if not workers and not self._gas_workers:
             return
 
-        minerals = _local_minerals(bot)
+        local_minerals, distant_candidates = mining_assignment_minerals(bot)
+        townhalls_early = _iter_townhalls(bot)
+        # Prefer LD lines closest to any Hatch (shortest haul), not nearest drone.
+        distant_candidates = sort_distant_minerals_by_base_proximity(
+            distant_candidates, townhalls_early
+        )
+        # Phase 1 pool = local only. Distant is gated after local seats fill
+        # (see two-phase assign below) so seat-count bugs cannot LD while the
+        # main still has free 2/field patches.
+        distant_minerals: List["Unit"] = []
+        minerals = list(local_minerals)
+        self._step_distant_tags = set()
         ready_extractors = self._ready_extractors(bot)
         # Do NOT prune sticky gas tags against mine_tags here — a gas drone can
         # briefly leave the mining role set (or observation) and must keep its
@@ -124,7 +155,7 @@ class SpeedMiningController(MiningController):
         if not minerals and not bot.townhalls and not ready_extractors:
             return
 
-        townhalls = _iter_townhalls(bot)
+        townhalls = townhalls_early or _iter_townhalls(bot)
         townhall = self._resolve_townhall(bot)
         if townhall is None and townhalls:
             townhall = townhalls[0]
@@ -133,9 +164,15 @@ class SpeedMiningController(MiningController):
         if not townhalls:
             townhalls = [townhall]
 
+        # Only local patches map to a Hatch — distant stay unmapped (LD).
         patch_to_th = self._map_patches_to_bases(
-            minerals, townhalls, radius=BASE_MINERAL_RADIUS
+            local_minerals, townhalls, radius=BASE_MINERAL_RADIUS
         )
+        seat_caps = self._base_seat_caps(local_minerals, patch_to_th)
+        # Available before gas pull-off / late assign in _step_worker.
+        self._step_patch_to_th = patch_to_th
+        self._step_seat_caps = seat_caps
+        self._step_townhalls = list(townhalls)
 
         # Extractor + underlying geyser tags (SC2 often keeps geyser as order_target).
         gas_tags = (
@@ -172,13 +209,65 @@ class SpeedMiningController(MiningController):
             for w in workers
             if int(w.tag) not in self._gas_workers and int(w.tag) not in fled
         ]
+        # Phase-1 prune against local-only pool drops stale LD sticky when the
+        # main still has seats (E2). Distant tags are re-added only after fill.
         self._prune_assignments(mineral_workers, minerals)
-        self._trim_base_surplus(mineral_workers, patch_to_th)
-        self._assign_unassigned(mineral_workers, minerals, patch_to_th=patch_to_th)
+        self._trim_patch_surplus(mineral_workers)
+        self._trim_base_surplus(mineral_workers, patch_to_th, seat_caps=seat_caps)
+        live_mineral_tags = {
+            int(w.tag)
+            for w in mineral_workers
+            if getattr(w, "tag", None) is not None
+        }
+        self._assign_unassigned(
+            mineral_workers,
+            minerals,
+            patch_to_th=patch_to_th,
+            seat_caps=seat_caps,
+            live_worker_tags=live_mineral_tags,
+        )
+
+        # Phase 2: only when every local seat is full, open the distant pool.
+        if distant_candidates and self._local_mineral_seats_full(
+            local_minerals,
+            patch_to_th,
+            seat_caps=seat_caps,
+            live_worker_tags=live_mineral_tags,
+        ):
+            distant_minerals = list(distant_candidates)
+            self._step_distant_tags = {
+                int(m.tag)
+                for m in distant_minerals
+                if getattr(m, "tag", None) is not None
+            }
+            minerals = list(local_minerals) + distant_minerals
+            self._assign_unassigned(
+                mineral_workers,
+                minerals,
+                patch_to_th=patch_to_th,
+                seat_caps=seat_caps,
+                live_worker_tags=live_mineral_tags,
+            )
+        else:
+            distant_minerals = []
+            self._step_distant_tags = set()
+
+        # Planner E3: sticky LD (or a pending surplus) means expand is urgent.
+        if self._step_distant_tags and any(
+            int(mtag) in self._step_distant_tags
+            for mtag in self._worker_to_patch.values()
+        ):
+            try:
+                bot._needs_long_distance = True
+            except Exception:
+                pass
 
         mineral_by_tag = {int(m.tag): m for m in minerals}
         open_townhall = self._townhall_with_open_mineral_slots(
-            townhalls, patch_to_th
+            townhalls,
+            patch_to_th,
+            seat_caps=seat_caps,
+            live_worker_tags=live_mineral_tags,
         )
 
         executor_owns = getattr(bot, "_executor_owns_gas", False) is True
@@ -301,11 +390,21 @@ class SpeedMiningController(MiningController):
         return mapping
 
     def _base_mineral_loads(
-        self, patch_to_th: Dict[int, "Unit"]
+        self,
+        patch_to_th: Dict[int, "Unit"],
+        *,
+        live_worker_tags: Optional[Set[int]] = None,
     ) -> Dict[int, int]:
-        """Townhall tag → number of sticky mineral workers on its patches."""
+        """
+        Townhall tag → sticky mineral workers on its patches.
+
+        When ``live_worker_tags`` is set, ignore sticky ghosts (builders / gas /
+        fled) so seat math cannot look "full" while the line is actually empty.
+        """
         loads: Dict[int, int] = {}
         for wtag, mtag in self._worker_to_patch.items():
+            if live_worker_tags is not None and int(wtag) not in live_worker_tags:
+                continue
             th = patch_to_th.get(int(mtag))
             if th is None:
                 continue
@@ -313,20 +412,61 @@ class SpeedMiningController(MiningController):
             loads[th_tag] = loads.get(th_tag, 0) + 1
         return loads
 
+    @staticmethod
+    def _base_seat_caps(
+        local_minerals: List["Unit"],
+        patch_to_th: Dict[int, "Unit"],
+    ) -> Dict[int, int]:
+        """Townhall tag → mineral seats (``patches × 2``). E2 local saturation."""
+        patches: Dict[int, int] = {}
+        for mineral in local_minerals:
+            tag = getattr(mineral, "tag", None)
+            if tag is None:
+                continue
+            th = patch_to_th.get(int(tag))
+            if th is None:
+                continue
+            th_tag = int(th.tag)
+            patches[th_tag] = patches.get(th_tag, 0) + 1
+        return {
+            th_tag: n * MAX_WORKERS_PER_PATCH for th_tag, n in patches.items()
+        }
+
+    def _trim_patch_surplus(self, workers: List["Unit"]) -> None:
+        """Unassign extras when a patch exceeds 2 sticky drones (E2)."""
+        worker_by_tag = {
+            int(w.tag): w for w in workers if getattr(w, "tag", None) is not None
+        }
+        for mtag, bucket in list(self._patch_to_workers.items()):
+            overflow = len(bucket) - MAX_WORKERS_PER_PATCH
+            if overflow <= 0:
+                continue
+            # Stable trim: highest tags first (usually newest surplus).
+            ranked = sorted(
+                (int(wtag) for wtag in bucket if int(wtag) in worker_by_tag),
+                reverse=True,
+            )
+            for wtag in ranked[:overflow]:
+                self._unassign(wtag)
+
     def _trim_base_surplus(
         self,
         workers: List["Unit"],
         patch_to_th: Dict[int, "Unit"],
+        *,
+        seat_caps: Optional[Dict[int, int]] = None,
     ) -> None:
-        """Unassign farthest workers when a base exceeds the mineral cap."""
+        """Unassign farthest workers when a base exceeds its patch seat cap."""
         if not patch_to_th:
             return
+        caps = seat_caps or {}
         worker_by_tag = {
             int(w.tag): w for w in workers if getattr(w, "tag", None) is not None
         }
         loads = self._base_mineral_loads(patch_to_th)
         for th_tag, count in list(loads.items()):
-            overflow = count - MAX_MINERAL_WORKERS_PER_BASE
+            cap = int(caps.get(th_tag, MAX_MINERAL_WORKERS_PER_BASE))
+            overflow = count - cap
             if overflow <= 0:
                 continue
             assigned: List[Tuple[int, int, "Unit"]] = []
@@ -372,16 +512,65 @@ class SpeedMiningController(MiningController):
         self,
         townhalls: List["Unit"],
         patch_to_th: Dict[int, "Unit"],
+        *,
+        seat_caps: Optional[Dict[int, int]] = None,
+        live_worker_tags: Optional[Set[int]] = None,
     ) -> Optional["Unit"]:
         """Nearest hatch (by list order) that still has mineral-drone capacity."""
-        loads = self._base_mineral_loads(patch_to_th)
+        loads = self._base_mineral_loads(
+            patch_to_th, live_worker_tags=live_worker_tags
+        )
+        caps = seat_caps or {}
         for th in townhalls:
             tag = getattr(th, "tag", None)
             if tag is None:
                 continue
-            if loads.get(int(tag), 0) < MAX_MINERAL_WORKERS_PER_BASE:
+            th_tag = int(tag)
+            cap = int(caps.get(th_tag, MAX_MINERAL_WORKERS_PER_BASE))
+            if loads.get(th_tag, 0) < cap:
                 return th
         return None
+
+    def _local_mineral_seats_full(
+        self,
+        local_minerals: List["Unit"],
+        patch_to_th: Dict[int, "Unit"],
+        *,
+        seat_caps: Optional[Dict[int, int]] = None,
+        live_worker_tags: Optional[Set[int]] = None,
+    ) -> bool:
+        """
+        True when every local patch is at 2 sticky drones (E2 phase-2 gate).
+
+        Distant patches must not enter the assign pool until this is True —
+        worker-count vs seats math alone was still LD-ing while main patches
+        sat empty.
+        """
+        if not local_minerals:
+            return True
+        live = live_worker_tags
+        for mineral in local_minerals:
+            tag = getattr(mineral, "tag", None)
+            if tag is None:
+                continue
+            mtag = int(tag)
+            bucket = self._patch_to_workers.get(mtag, ())
+            if live is None:
+                load = len(bucket)
+            else:
+                load = sum(1 for wtag in bucket if int(wtag) in live)
+            if load < MAX_WORKERS_PER_PATCH:
+                return False
+        # Also require base seat caps filled when mapping exists (no holes).
+        caps = seat_caps or {}
+        if caps and patch_to_th:
+            loads = self._base_mineral_loads(
+                patch_to_th, live_worker_tags=live_worker_tags
+            )
+            for th_tag, cap in caps.items():
+                if int(loads.get(th_tag, 0)) < int(cap):
+                    return False
+        return True
 
     def _prune_assignments(self, workers: List["Unit"], minerals: List["Unit"]) -> None:
         live_workers = {int(w.tag) for w in workers}
@@ -390,6 +579,80 @@ class SpeedMiningController(MiningController):
             mtag = self._worker_to_patch[wtag]
             if wtag not in live_workers or mtag not in live_minerals:
                 self._unassign(wtag)
+
+    def _reclaim_long_distance_for_local_seats(
+        self,
+        workers: List["Unit"],
+        local_minerals: List["Unit"],
+        distant_minerals: List["Unit"],
+        *,
+        patch_to_th: Dict[int, "Unit"],
+        seat_caps: Dict[int, int],
+        live_worker_tags: Optional[Set[int]] = None,
+    ) -> None:
+        """
+        Unassign sticky LD workers while any local base still has open seats.
+
+        Distant tags stay in the assign pool whenever total workers > seats
+        (builders used to inflate that). Sticky LD then never pruned, so the
+        main could sit underfilled while surplus chewed a far expo. Reclaim
+        until local 2/field is full; leftover surplus re-assigns to LD after.
+        """
+        if not local_minerals or not self._step_distant_tags:
+            return
+        live = live_worker_tags or {
+            int(w.tag) for w in workers if getattr(w, "tag", None) is not None
+        }
+        local_tags = {
+            int(m.tag)
+            for m in local_minerals
+            if getattr(m, "tag", None) is not None
+        }
+        if not local_tags:
+            return
+        distant_by_tag = {
+            int(m.tag): m
+            for m in distant_minerals
+            if getattr(m, "tag", None) is not None
+        }
+        halls = self._step_townhalls
+
+        def local_open_seats() -> int:
+            loads = self._base_mineral_loads(
+                patch_to_th, live_worker_tags=live
+            )
+            if seat_caps:
+                open_n = 0
+                for th_tag, cap in seat_caps.items():
+                    open_n += max(0, int(cap) - int(loads.get(th_tag, 0)))
+                return open_n
+            on_local = sum(
+                1
+                for wtag, mtag in self._worker_to_patch.items()
+                if wtag in live and int(mtag) in local_tags
+            )
+            return max(0, len(local_tags) * MAX_WORKERS_PER_PATCH - on_local)
+
+        # Prefer reclaiming the farthest LD line first (worst haul).
+        ld_workers: List[Tuple[float, int]] = []
+        for wtag, mtag in self._worker_to_patch.items():
+            if wtag not in live:
+                continue
+            if int(mtag) not in self._step_distant_tags:
+                continue
+            patch = distant_by_tag.get(int(mtag))
+            dist = (
+                _min_distance_to_bases(patch, halls)
+                if patch is not None
+                else float(mtag)
+            )
+            ld_workers.append((float(dist), int(wtag)))
+        ld_workers.sort(key=lambda row: (-row[0], -row[1]))
+
+        for _dist, wtag in ld_workers:
+            if local_open_seats() <= 0:
+                break
+            self._unassign(wtag)
 
     def _unassign(self, worker_tag: int) -> None:
         mtag = self._worker_to_patch.pop(worker_tag, None)
@@ -407,16 +670,23 @@ class SpeedMiningController(MiningController):
         minerals: List["Unit"],
         *,
         patch_to_th: Optional[Dict[int, "Unit"]] = None,
+        seat_caps: Optional[Dict[int, int]] = None,
+        live_worker_tags: Optional[Set[int]] = None,
     ) -> None:
         if not minerals:
             return
         mapping = patch_to_th or {}
+        caps = seat_caps or {}
         for worker in workers:
             wtag = int(worker.tag)
             if wtag in self._worker_to_patch or wtag in self._gas_workers:
                 continue
             patch = self._pick_patch_for_worker(
-                worker, minerals, patch_to_th=mapping
+                worker,
+                minerals,
+                patch_to_th=mapping,
+                seat_caps=caps,
+                live_worker_tags=live_worker_tags,
             )
             if patch is None:
                 continue
@@ -430,36 +700,70 @@ class SpeedMiningController(MiningController):
         minerals: List["Unit"],
         *,
         patch_to_th: Optional[Dict[int, "Unit"]] = None,
+        seat_caps: Optional[Dict[int, int]] = None,
+        live_worker_tags: Optional[Set[int]] = None,
     ) -> Optional["Unit"]:
         """
-        Prefer under-saturated patches on bases below the 16-drone mineral cap.
+        Prefer under-saturated local patches (2/field, seats = patches×2).
 
-        Never overfill a base when another hatch still has open patch slots —
-        that was stacking everyone on the main.
+        When local seats are full, assign surplus to unmapped distant patches
+        (long-distance mining / E2). Never soft-overfill a local line.
         """
         mapping = patch_to_th or {}
-        base_loads = self._base_mineral_loads(mapping) if mapping else {}
+        caps = seat_caps or {}
+        base_loads = (
+            self._base_mineral_loads(mapping, live_worker_tags=live_worker_tags)
+            if mapping
+            else {}
+        )
 
         def load(m: "Unit") -> int:
             return len(self._patch_to_workers.get(int(m.tag), ()))
 
-        def base_open(m: "Unit") -> bool:
+        def pick_local(pool: List["Unit"]) -> Optional["Unit"]:
+            if not pool:
+                return None
+            empties = [m for m in pool if load(m) == 0]
+            use = empties if empties else pool
+            return min(use, key=lambda m: worker.distance_to(m.position))
+
+        def pick_distant(pool: List["Unit"]) -> Optional["Unit"]:
+            """
+            Closest-to-any-base first; fill that line to 2 before a farther one.
+
+            Do not prefer an empty far patch over a nearer patch that still
+            has a free seat (that stranded surplus on the wrong expo).
+            """
+            if not pool:
+                return None
+            halls = self._step_townhalls
+            return min(
+                pool,
+                key=lambda m: (
+                    _min_distance_to_bases(m, halls),
+                    load(m),
+                    float(worker.distance_to(m.position)),
+                ),
+            )
+
+        local_under: List["Unit"] = []
+        distant_under: List["Unit"] = []
+        for m in minerals:
+            if load(m) >= MAX_WORKERS_PER_PATCH:
+                continue
             th = mapping.get(int(m.tag))
             if th is None:
-                # Unmapped patch (no nearby hatch): only use as last resort.
-                return not mapping
-            return base_loads.get(int(th.tag), 0) < MAX_MINERAL_WORKERS_PER_BASE
+                distant_under.append(m)
+                continue
+            th_tag = int(th.tag)
+            cap = int(caps.get(th_tag, MAX_MINERAL_WORKERS_PER_BASE))
+            if base_loads.get(th_tag, 0) < cap:
+                local_under.append(m)
 
-        under = [
-            m
-            for m in minerals
-            if load(m) < MAX_WORKERS_PER_PATCH and base_open(m)
-        ]
-        if not under:
-            return None
-        empties = [m for m in under if load(m) == 0]
-        pool = empties if empties else under
-        return min(pool, key=lambda m: worker.distance_to(m.position))
+        chosen = pick_local(local_under)
+        if chosen is not None:
+            return chosen
+        return pick_distant(distant_under)
 
     def _step_worker(
         self,
@@ -488,10 +792,18 @@ class SpeedMiningController(MiningController):
         )
         returning = bool(getattr(worker, "is_returning", False)) or carrying
 
+        # Long-distance patches: plain gather/return — speed boost is for a
+        # nearby Hatch mineral line. Boosting toward a far hatch vs a distant
+        # patch made drones jitter and never mine (E2 bridge).
+        long_distance = mtag is not None and int(mtag) in self._step_distant_tags
+
         # Finish delivery first — never interrupt a gas pull with mineral gather
         # (that oscillates hatch ↔ minerals until cargo drops).
         if returning and n_orders < 2:
-            self._boost_return(bot, worker, townhall)
+            if long_distance:
+                bot.do(worker(AbilityId.SMART, townhall))
+            else:
+                self._boost_return(bot, worker, townhall)
             return
 
         # Steal non-reserved drones off extractors even if they still show a
@@ -509,28 +821,52 @@ class SpeedMiningController(MiningController):
                 assigned = self._assigned_harvester_count(extractors)
                 if assigned <= max(0, int(quota)):
                     return
-            minerals = list(mineral_by_tag.values()) or _local_minerals(bot)
+            minerals = list(mineral_by_tag.values())
+            if not minerals:
+                minerals = self._minerals_for_late_assign(bot)
             self._redirect_off_gas(bot, worker, minerals, townhall)
             return
 
         if mineral is None:
-            # No sticky patch under the soft 16/base cap. Never spam move(hatch)
-            # every frame — that looked like drones "running around doing
-            # nothing" (user observation). Soft-overfill the nearest patch
-            # instead so surplus workers still mine.
+            # No sticky seat. Late-assign into open 2/field seats only — never
+            # soft-overfill. Parking at the hatch is only for surplus when the
+            # local line is *already* full (and LD has no seat). The old branch
+            # parked whenever open_townhall was set (seats still open) — that
+            # yanked under-saturated 1-base drones off the line to idle on the
+            # Hatch (E2).
             if returning:
                 return
-            minerals = list(mineral_by_tag.values()) or _local_minerals(bot)
-            if minerals:
-                dest = min(minerals, key=lambda m: worker.distance_to(m))
-                bot.do(worker.gather(dest))
-            elif open_townhall is not None:
-                # No patches visible — only walk if far from the hatch.
+            minerals = list(mineral_by_tag.values())
+            if not minerals:
+                minerals = self._minerals_for_late_assign(bot)
+            patch = self._pick_patch_for_worker(
+                worker,
+                minerals,
+                patch_to_th=self._step_patch_to_th,
+                seat_caps=self._step_seat_caps,
+            )
+            if patch is not None:
+                mtag_new = int(patch.tag)
+                self._worker_to_patch[wtag] = mtag_new
+                self._patch_to_workers.setdefault(mtag_new, set()).add(wtag)
+                bot.do(worker.gather(patch))
+            elif open_townhall is None and townhall is not None:
+                # Local seats full, no LD patch — wait at hatch for expand.
                 try:
-                    if float(worker.distance_to(open_townhall)) > 4.0:
-                        bot.do(worker.move(open_townhall.position))
+                    if float(worker.distance_to(townhall)) > 4.0:
+                        bot.do(worker.move(townhall.position))
                 except (TypeError, ValueError):
                     pass
+            return
+
+        if long_distance:
+            # Plain SC2 gather — do not move/SMART boost across the map.
+            if n_orders >= 1:
+                targets = _all_order_target_tags(worker)
+                if int(mineral.tag) in targets:
+                    return
+            if worker.is_idle or not getattr(worker, "is_gathering", False):
+                bot.do(worker.gather(mineral))
             return
 
         # Already speed-mining the *correct* sticky patch — leave the queue.
@@ -613,9 +949,10 @@ class SpeedMiningController(MiningController):
             or getattr(worker, "is_returning", False)
         )
 
-    @staticmethod
-    def _pull_worker_to_minerals(bot: "BotAI", worker: "Unit", minerals: List["Unit"]) -> None:
-        """Hard-clear gas orders (stop) then send to minerals — kills queued gather."""
+    def _pull_worker_to_minerals(
+        self, bot: "BotAI", worker: "Unit", minerals: List["Unit"]
+    ) -> None:
+        """Hard-clear gas orders (stop) then send to an open mineral seat."""
         if not minerals:
             return
         stop = getattr(worker, "stop", None)
@@ -624,8 +961,21 @@ class SpeedMiningController(MiningController):
                 bot.do(stop())
             except Exception:
                 pass
-        nearest = min(minerals, key=lambda m: worker.distance_to(m))
-        bot.do(worker.gather(nearest))
+        patch = self._pick_patch_for_worker(
+            worker,
+            minerals,
+            patch_to_th=self._step_patch_to_th,
+            seat_caps=self._step_seat_caps,
+        )
+        if patch is None:
+            # No open 2/field seat — do not soft-overfill; next mineral step
+            # will LD-assign or idle.
+            return
+        wtag = int(worker.tag)
+        mtag = int(patch.tag)
+        self._worker_to_patch[wtag] = mtag
+        self._patch_to_workers.setdefault(mtag, set()).add(wtag)
+        bot.do(worker.gather(patch))
 
     def _redirect_off_gas(
         self,
@@ -818,7 +1168,7 @@ class SpeedMiningController(MiningController):
                 tags = gas_tags if gas_tags is not None else self._gas_order_tags(
                     bot, extractors
                 )
-                minerals = _local_minerals(bot)
+                minerals = self._minerals_for_late_assign(bot)
                 townhalls = _iter_townhalls(bot)
                 townhall = townhalls[0] if townhalls else None
                 live = {
@@ -842,7 +1192,7 @@ class SpeedMiningController(MiningController):
             return
 
         tags = gas_tags if gas_tags is not None else self._gas_order_tags(bot, extractors)
-        minerals = _local_minerals(bot)
+        minerals = self._minerals_for_late_assign(bot)
         townhalls = _iter_townhalls(bot)
         townhall = townhalls[0] if townhalls else None
         live = {

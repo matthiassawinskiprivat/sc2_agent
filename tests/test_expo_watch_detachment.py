@@ -58,14 +58,18 @@ def _bot(
     enemies,
     *,
     home=Point2((10.0, 10.0)),
+    natural=None,
     enemy_start=Point2((100.0, 100.0)),
     ramp_top=Point2((18.0, 14.0)),
 ):
     th = SimpleNamespace(position=home, tag=100)
+    halls = [th]
+    if isinstance(natural, Point2):
+        halls.append(SimpleNamespace(position=natural, tag=101))
     townhalls = MagicMock()
     townhalls.exists = True
     townhalls.first = th
-    townhalls.__iter__ = lambda self: iter([th])
+    townhalls.__iter__ = lambda self, _h=halls: iter(_h)
     ramp = SimpleNamespace(
         top_center=ramp_top,
         bottom_center=Point2((ramp_top.x + 4.0, ramp_top.y + 4.0)),
@@ -98,15 +102,18 @@ def test_select_tip_prefers_two_lings():
     assert all(u.type_id == UnitTypeId.ZERGLING for u in tip)
 
 
-def test_runby_keeps_roaches_on_home_ramp():
+def test_runby_keeps_roaches_at_natural_front():
     """
-    L18: during ling run-by, Roaches stay home; only Zerglings tip/rest forward.
+    L18: during ling run-by, Roaches stay home at natural front; only Lings tip.
 
-    Otherwise the rebound army joins the counter-attack and the main is empty.
+    Otherwise the rebound army joins the counter-attack and the natural is empty.
     """
+    from src.runtime.stub_combat_controller import own_natural_front_park_point
+
     expo = Point2((80.0, 50.0))
     park = Point2((55.0, 95.0))
     ramp_top = Point2((18.0, 14.0))
+    natural = Point2((40.0, 30.0))
     tip_lings = [
         _unit(tag=1, type_id=UnitTypeId.ZERGLING, x=78.0, y=50.0),
         _unit(tag=2, type_id=UnitTypeId.ZERGLING, x=79.0, y=50.0),
@@ -124,7 +131,14 @@ def test_runby_keeps_roaches_on_home_ramp():
         _unit(tag=50 + i, type_id=UnitTypeId.ADEPT, x=98.0, y=98.0)
         for i in range(2)
     ]
-    bot = _bot(tip_lings + rest_lings + roaches, adepts, ramp_top=ramp_top)
+    bot = _bot(
+        tip_lings + rest_lings + roaches,
+        adepts,
+        ramp_top=ramp_top,
+        natural=natural,
+    )
+    expected = own_natural_front_park_point(bot)
+    assert expected is not None
     ctrl = StubCombatController()
     ctrl._expo_watch_tip_tags = {1, 2}
     ctrl.apply(
@@ -139,22 +153,25 @@ def test_runby_keeps_roaches_on_home_ramp():
         ),
     )
     for u in tip_lings + rest_lings:
-        # Lings may move to natural / park — never ordered to home ramp as a pack.
+        # Lings may move to natural / park — never ordered home as a pack.
         if u.move.called:
             dest = Point2((u.move.call_args[0][0].x, u.move.call_args[0][0].y))
-            assert float(dest.distance_to(ramp_top)) > 5.0
+            assert float(dest.distance_to(expected)) > 5.0
     for u in roaches:
         u.attack.assert_not_called()
         assert u.move.called
         dest = Point2((u.move.call_args[0][0].x, u.move.call_args[0][0].y))
-        assert float(dest.distance_to(ramp_top)) < 1.0 or dest == ramp_top
+        assert float(dest.distance_to(expected)) < 1.0 or dest == expected
 
 
 def test_runby_home_guard_roaches_attack_when_base_raided():
     """L18 park must not soft-lock Roaches on move while Adepts raid home."""
+    from src.runtime.stub_combat_controller import own_natural_front_park_point
+
     expo = Point2((80.0, 50.0))
     park = Point2((55.0, 95.0))
     ramp_top = Point2((18.0, 14.0))
+    natural = Point2((40.0, 30.0))
     tip_lings = [
         _unit(tag=1, type_id=UnitTypeId.ZERGLING, x=78.0, y=50.0),
         _unit(tag=2, type_id=UnitTypeId.ZERGLING, x=79.0, y=50.0),
@@ -163,9 +180,17 @@ def test_runby_home_guard_roaches_attack_when_base_raided():
         _unit(tag=i, type_id=UnitTypeId.ZERGLING, x=52.0 + (i % 3), y=93.0)
         for i in range(3, 9)
     ]
-    # Roaches already on the ramp; raiders also on the ramp (outside hatch 10).
+    # Place roaches/raiders near natural front (outside hatch bubble).
+    bot_probe = _bot([], [], ramp_top=ramp_top, natural=natural)
+    front = own_natural_front_park_point(bot_probe)
+    assert front is not None
     roaches = [
-        _unit(tag=20 + i, type_id=UnitTypeId.ROACH, x=17.0 + 0.3 * i, y=14.0)
+        _unit(
+            tag=20 + i,
+            type_id=UnitTypeId.ROACH,
+            x=front.x + 0.3 * i,
+            y=front.y,
+        )
         for i in range(4)
     ]
     for r in roaches:
@@ -173,7 +198,12 @@ def test_runby_home_guard_roaches_attack_when_base_raided():
         r.ground_dps = 11.2
         r.weapon_cooldown = 0.0
     raiders = [
-        _unit(tag=50 + i, type_id=UnitTypeId.ADEPT, x=20.0 + 0.4 * i, y=15.0)
+        _unit(
+            tag=50 + i,
+            type_id=UnitTypeId.ADEPT,
+            x=front.x + 2.0 + 0.4 * i,
+            y=front.y + 1.0,
+        )
         for i in range(4)
     ]
     for a in raiders:
@@ -182,7 +212,12 @@ def test_runby_home_guard_roaches_attack_when_base_raided():
         a.health = 70.0
         a.health_max = 70.0
         a.shield = 70.0
-    bot = _bot(tip_lings + rest_lings + roaches, raiders, ramp_top=ramp_top)
+    bot = _bot(
+        tip_lings + rest_lings + roaches,
+        raiders,
+        ramp_top=ramp_top,
+        natural=natural,
+    )
     ctrl = StubCombatController()
     ctrl._expo_watch_tip_tags = {1, 2}
     ctrl.apply(
@@ -201,10 +236,13 @@ def test_runby_home_guard_roaches_attack_when_base_raided():
     assert not all(r.move.called and not r.attack.called for r in roaches)
 
 
-def test_force_forward_keeps_roaches_on_home_ramp():
+def test_force_forward_keeps_roaches_at_natural_front():
     """L18: leftover-ling force_forward dive must not drag Roaches forward."""
+    from src.runtime.stub_combat_controller import own_natural_front_park_point
+
     main = Point2((100.0, 100.0))
     ramp_top = Point2((18.0, 14.0))
+    natural = Point2((40.0, 30.0))
     lings = [
         _unit(tag=i, type_id=UnitTypeId.ZERGLING, x=40.0 + i, y=40.0)
         for i in range(1, 7)
@@ -213,7 +251,9 @@ def test_force_forward_keeps_roaches_on_home_ramp():
         _unit(tag=20 + i, type_id=UnitTypeId.ROACH, x=12.0 + i, y=12.0)
         for i in range(3)
     ]
-    bot = _bot(lings + roaches, [], ramp_top=ramp_top)
+    bot = _bot(lings + roaches, [], ramp_top=ramp_top, natural=natural)
+    expected = own_natural_front_park_point(bot)
+    assert expected is not None
     ctrl = StubCombatController()
     ctrl.apply(
         bot,
@@ -228,21 +268,32 @@ def test_force_forward_keeps_roaches_on_home_ramp():
         u.attack.assert_not_called()
         assert u.move.called
         dest = Point2((u.move.call_args[0][0].x, u.move.call_args[0][0].y))
-        assert float(dest.distance_to(ramp_top)) < 1.0 or dest == ramp_top
+        assert float(dest.distance_to(expected)) < 1.0 or dest == expected
     # At least some lings received a forward order (move or attack).
     assert any(u.move.called or u.attack.called for u in lings)
 
 
 def test_force_forward_home_guard_roaches_attack_when_raided():
     """L18 force_forward guard fights a home raid instead of move-only park."""
+    from src.runtime.stub_combat_controller import own_natural_front_park_point
+
     main = Point2((100.0, 100.0))
     ramp_top = Point2((18.0, 14.0))
+    natural = Point2((40.0, 30.0))
     lings = [
         _unit(tag=i, type_id=UnitTypeId.ZERGLING, x=40.0 + i, y=40.0)
         for i in range(1, 7)
     ]
+    bot_probe = _bot([], [], ramp_top=ramp_top, natural=natural)
+    front = own_natural_front_park_point(bot_probe)
+    assert front is not None
     roaches = [
-        _unit(tag=20 + i, type_id=UnitTypeId.ROACH, x=17.0 + 0.3 * i, y=14.0)
+        _unit(
+            tag=20 + i,
+            type_id=UnitTypeId.ROACH,
+            x=front.x + 0.3 * i,
+            y=front.y,
+        )
         for i in range(3)
     ]
     for r in roaches:
@@ -250,7 +301,12 @@ def test_force_forward_home_guard_roaches_attack_when_raided():
         r.ground_dps = 11.2
         r.weapon_cooldown = 0.0
     raiders = [
-        _unit(tag=50 + i, type_id=UnitTypeId.ZEALOT, x=19.0 + 0.3 * i, y=15.0)
+        _unit(
+            tag=50 + i,
+            type_id=UnitTypeId.ZEALOT,
+            x=front.x + 2.0 + 0.3 * i,
+            y=front.y + 1.0,
+        )
         for i in range(3)
     ]
     for z in raiders:
@@ -259,7 +315,7 @@ def test_force_forward_home_guard_roaches_attack_when_raided():
         z.health = 100.0
         z.health_max = 100.0
         z.shield = 50.0
-    bot = _bot(lings + roaches, raiders, ramp_top=ramp_top)
+    bot = _bot(lings + roaches, raiders, ramp_top=ramp_top, natural=natural)
     ctrl = StubCombatController()
     ctrl.apply(
         bot,
@@ -284,12 +340,65 @@ def test_sticky_tip_replaced_when_dead():
     assert {u.tag for u in tip2} == {3, 4}
 
 
+def test_tip12_keeps_roaches_at_home_guard():
+    """L18: unprotected-expo tip-12 must not send the Roach ball as tip."""
+    from src.runtime.stub_combat_controller import own_natural_front_park_point
+
+    expo = Point2((80.0, 50.0))
+    ramp_top = Point2((18.0, 14.0))
+    natural = Point2((40.0, 30.0))
+    lings = [
+        _unit(tag=i, type_id=UnitTypeId.ZERGLING, x=50.0 + i, y=40.0)
+        for i in range(1, 13)
+    ]
+    bot_probe = _bot([], [], ramp_top=ramp_top, natural=natural)
+    front = own_natural_front_park_point(bot_probe)
+    assert front is not None
+    roaches = [
+        _unit(
+            tag=20 + i,
+            type_id=UnitTypeId.ROACH,
+            x=front.x + 0.3 * i,
+            y=front.y,
+        )
+        for i in range(8)
+    ]
+    bot = _bot(
+        lings + roaches,
+        [],
+        ramp_top=ramp_top,
+        natural=natural,
+    )
+    ctrl = StubCombatController()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=expo,
+            engage_army=False,
+            detachment_size=HARASS_EXPO_DETACHMENT,
+            rest_forward=False,
+        ),
+    )
+    # Roaches stay on the home-guard park — never tip toward the expo.
+    for r in roaches:
+        r.attack.assert_not_called()
+        if r.move.called:
+            dest = Point2((r.move.call_args[0][0].x, r.move.call_args[0][0].y))
+            assert float(dest.distance_to(front)) < 1.5 or dest == front
+    # Lings still form the tip detachment.
+    assert any(u.move.called or u.attack.called for u in lings)
+
+
 def test_harass_expo_intent_has_detachment_of_two():
+    # L56: tip-12 needs a Roach-era home ball (8–19). Pure ling packs flood.
     sit = ArmySituation(
         own_start=(10.0, 10.0),
         enemy_start=(100.0, 100.0),
         own_army_power=80.0,
         enemy_army_power=200.0,
+        own_roach_count=12,
+        own_ling_count=20,
         unprotected_expos=(VisibleExpo(x=90.0, y=70.0, defender_power=5.0),),
     )
     intent = plan_army(sit, attack_gate_open=False)
@@ -402,6 +511,88 @@ def test_ling_runby_rest_dives_workers_when_army_leaves():
         assert u.attack.call_args[0][0] is probe or getattr(
             u.attack.call_args[0][0], "x", None
         ) in (102.0, 100.0)
+
+
+def test_rest_dives_empty_main_even_when_leaving_army_brushes_pack():
+    """L17: leaving army behind rest must not cancel the empty-main dive (flee beat dive)."""
+    from src.teacher.runby_geometry import runby_rest_staging_point
+
+    home = Point2((10.0, 10.0))
+    expo = Point2((80.0, 50.0))
+    enemy_main = Point2((100.0, 100.0))
+    park = runby_rest_staging_point(home, enemy_main, natural=expo, third=None)
+    tip_lings = [
+        _unit(tag=1, type_id=UnitTypeId.ZERGLING, x=78.0, y=50.0),
+        _unit(tag=2, type_id=UnitTypeId.ZERGLING, x=79.0, y=50.0),
+    ]
+    rest = [
+        _unit(
+            tag=i,
+            type_id=UnitTypeId.ZERGLING,
+            x=float(park.x) + (i % 3) - 1,
+            y=float(park.y) + (i % 2),
+        )
+        for i in range(3, 13)
+    ]
+    scv = _unit(tag=90, type_id=UnitTypeId.SCV, x=102.0, y=100.0, worker=True)
+    # Move-out past natural toward us.
+    leave = Point2(
+        (
+            float(expo.x) + (float(home.x) - float(expo.x)) * 0.25,
+            float(expo.y) + (float(home.y) - float(expo.y)) * 0.25,
+        )
+    )
+    # One marine brushes the pack from the *home* side of rest (behind dive
+    # origin) so threats_on_rest fires but rest→main stays clear.
+    brush = park.towards(home, 8.0)
+    marines = [
+        _unit(tag=50, type_id=UnitTypeId.MARINE, x=float(brush.x), y=float(brush.y)),
+        _unit(
+            tag=51,
+            type_id=UnitTypeId.MARINE,
+            x=float(leave.x),
+            y=float(leave.y),
+        ),
+        _unit(
+            tag=52,
+            type_id=UnitTypeId.MARINE,
+            x=float(leave.x) + 1.0,
+            y=float(leave.y),
+        ),
+    ]
+    for m in marines:
+        m.ground_dps = 9.8
+        m.ground_range = 5.0
+        m.health = 45.0
+        m.health_max = 45.0
+    bot = _bot(tip_lings + rest, [scv] + marines)
+    ctrl = StubCombatController()
+    ctrl._expo_watch_tip_tags = {1, 2}
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.DEFEND,
+            target_pos=expo,
+            engage_army=False,
+            detachment_size=2,
+            hold_pos=park,
+            rest_forward=True,
+        ),
+    )
+    # Must dive workers / main — not flee-move away from the brushing marine.
+    attacked = 0
+    for u in rest:
+        if u.attack.called:
+            attacked += 1
+            tgt = u.attack.call_args[0][0]
+            assert tgt is scv or (
+                isinstance(tgt, Point2)
+                and float(tgt.distance_to(enemy_main)) < 1.0
+            )
+        assert not (
+            u.move.called and not u.attack.called
+        ), "must not flee the leaving ball instead of diving the empty main"
+    assert attacked >= 4
 
 
 def test_rest_attack_moves_main_when_clear_even_in_fow():

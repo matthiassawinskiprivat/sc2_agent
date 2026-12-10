@@ -26,6 +26,19 @@ class RoachTransitionPhase(str, Enum):
     ARMY_TECH = "army_tech"
 
 
+class BaneTransitionPhase(str, Enum):
+    """
+    Baneling rush BO: gas trio + nest → natural → Lair/Hooks in parallel with
+    drone cap + Lings → second gas after Hooks → mass Ling/Bane waves.
+    """
+
+    PRE_NEST = "pre_nest"
+    EXPAND = "expand"
+    LAIR = "lair"
+    HOOKS = "hooks"
+    ARMY = "army"
+
+
 def game_townhalls_started(world: WorldState) -> int:
     """
     Ready townhalls + Hatcheries morphing in-game.
@@ -80,17 +93,105 @@ def roach_transition_phase(world: WorldState) -> RoachTransitionPhase:
     return RoachTransitionPhase.WARREN
 
 
+def bane_transition_phase(world: WorldState) -> BaneTransitionPhase:
+    """
+    Derive the legal ``bane_transition`` BO phase from world.
+
+    Expand the natural **before** the Baneling Nest (matrix Magannatha:
+    nest-first floated the Hatch bank on 1-base after the Terran switch).
+    Nest / Lair follow once 2-base is started.
+    """
+    th = game_townhalls_started(world)
+    if th < 2:
+        return BaneTransitionPhase.EXPAND
+    nest = int(world.total("BANELINGNEST") or 0)
+    if nest < 1:
+        return BaneTransitionPhase.PRE_NEST
+    # Lair as soon as nest + natural are in — do not wait for a drone cap or
+    # a Ling count (Hooks is the timing; larva keep making Lings in parallel).
+    if int(world.total("LAIR") or 0) < 1:
+        return BaneTransitionPhase.LAIR
+    if not world.has_upgrade("CENTRIFICALHOOKS"):
+        return BaneTransitionPhase.HOOKS
+    return BaneTransitionPhase.ARMY
+
+
+def bane_gas_workers(world: WorldState) -> int:
+    """
+    Gas quota for ``bane_transition``.
+
+    PRE_NEST / EXPAND: keep the opening trio (nest 50 gas, then Lair bank) —
+    never zero gas to chase a drone count. LAIR / HOOKS / ARMY: fill every
+    ready extractor seat (second geyser unlocks after Hooks).
+    """
+    phase = bane_transition_phase(world)
+    ready_ext = int(world.ready("EXTRACTOR") or 0)
+    slots = 3 * max(0, ready_ext)
+    drones = int(world.ready("DRONE") or 0)
+    if phase in (BaneTransitionPhase.PRE_NEST, BaneTransitionPhase.EXPAND):
+        return min(3, slots, max(0, drones))
+    return min(slots, max(0, drones))
+
+
+def enforce_bane_transition(
+    world: WorldState,
+    *,
+    gas_workers: int,
+    macro: Any = None,
+) -> Tuple[int, Any]:
+    """Clamp gas + macro for ``bane_transition`` phases."""
+    from sc2.ids.unit_typeid import UnitTypeId
+
+    from src.agent.commands import Command, CommandType
+
+    phase = bane_transition_phase(world)
+    gas = int(bane_gas_workers(world))  # phase owns quota
+
+    if macro is None:
+        return gas, None
+    ut = getattr(macro, "unit_type_id", None)
+    ct = getattr(macro, "command_type", None)
+
+    # 1-base: natural first — block nest / Lair until the Hatch is started.
+    if phase == BaneTransitionPhase.EXPAND:
+        if ut in (UnitTypeId.BANELINGNEST, UnitTypeId.LAIR):
+            return gas, None
+        return gas, macro
+
+    # 2-base, nest missing: build nest; no Lair / no 3rd yet.
+    if phase == BaneTransitionPhase.PRE_NEST:
+        if ut == UnitTypeId.LAIR:
+            return gas, None
+        if ct == CommandType.EXPAND or ut == UnitTypeId.HATCHERY:
+            if game_townhalls_started(world) >= 2:
+                return gas, None
+        return gas, macro
+
+    # No 3rd Hatch until Hooks (macro Hatch allowed in ARMY with mineral bank).
+    if phase != BaneTransitionPhase.ARMY:
+        if ct == CommandType.EXPAND or ut == UnitTypeId.HATCHERY:
+            if game_townhalls_started(world) >= 2:
+                return gas, None
+
+    return gas, macro
+
+
 def saturate_gas_workers(world: WorldState) -> int:
     """
     Gas drones after the rush eco stop (or warren already started).
 
-    Default: at most 3 on the opening extractor. When mineral-bank dual gas
-    (minerals > 500 after warren) is unlocked, fill up to 3 per ready
-    extractor. Until ``EXPAND_SATURATE_DRONES`` exist, gas stays 0 so the BO
-    fills minerals first — **except** once a Roach Warren is started, keep
-    gas filled even if the morphing drone briefly dips below that stop.
+    Fill **every ready extractor** (3 seats each). How many extractors exist
+    is gated by ``_phase_max_extractors`` / want_extractor — do not hard-cap
+    at 2 here (that left contain's 3rd gas and multi-base lines empty while
+    minerals banked — G14 / season-2 matrix). Until ``EXPAND_SATURATE_DRONES``
+    exist, gas stays 0 so the BO fills minerals first — **except** once a
+    Roach Warren is started, keep gas filled even if the morphing drone
+    briefly dips below that stop.
+
+    **G19:** a critical worker wipe (militia leftovers) still forces gas=0 so
+    minerals recover — do not park the last 3–4 drones on extractors.
     """
-    from src.teacher.economy_planner import bank_skew_allows_dual_gas
+    from src.teacher.economy_planner import clamp_gas_for_mineral_recovery
     from src.teacher.milestones import EXPAND_SATURATE_DRONES
 
     drones = int(world.ready("DRONE") or 0)
@@ -99,9 +200,10 @@ def saturate_gas_workers(world: WorldState) -> int:
         if drones < int(EXPAND_SATURATE_DRONES):
             return 0
     ready_ext = int(world.ready("EXTRACTOR") or 0)
-    max_ext = 2 if bank_skew_allows_dual_gas(world) else 1
-    slots = 3 * min(max_ext, ready_ext)
-    return min(slots, max(0, drones))
+    slots = 3 * max(0, ready_ext)
+    return int(
+        clamp_gas_for_mineral_recovery(drones, min(slots, max(0, drones)))
+    )
 
 
 def enforce_roach_transition(
@@ -255,7 +357,15 @@ def executor_blocks_tech_pre_expand(bot: Any) -> bool:
 
 
 def executor_blocks_warren_pre_saturate(bot: Any) -> bool:
-    """True → warren/lair illegal until EXPAND_SATURATE_DRONES on 2 bases."""
+    """
+    True → warren/lair illegal until EXPAND_SATURATE_DRONES on 2 bases.
+
+    Once a Roach Warren is already started, never block Lair on a drone dip
+    (militia deaths / morph spend). Phase derivation already leaves SATURATE
+    when the warren exists; the executor must match or Lair stays chat-blocked
+    forever, tip-12 never yields to the upgrade attack gate, and the 3rd Hatch
+    keeps failing ``executor_blocks_third_pre_army_tech``.
+    """
     from src.teacher.milestones import (
         EXPAND_SATURATE_DRONES,
         uses_expand_saturate_warren,
@@ -263,6 +373,10 @@ def executor_blocks_warren_pre_saturate(bot: Any) -> bool:
 
     strategy = str(getattr(bot, "_teacher_strategy", "") or "")
     if not uses_expand_saturate_warren(strategy):
+        return False
+    # Warren already in → ROACH_BALL / LAIR / ARMY_TECH. Do not re-enter the
+    # saturate drone gate (matches ``roach_transition_phase``).
+    if _live_warren_started(bot):
         return False
     th = live_game_townhalls_started(bot)
     if th < 2:
@@ -274,8 +388,81 @@ def executor_blocks_warren_pre_saturate(bot: Any) -> bool:
     return drones < int(EXPAND_SATURATE_DRONES)
 
 
+def _live_roach_count(bot: Any) -> int:
+    """Ready Roaches including burrowed (matches WorldState.ready('ROACH'))."""
+    from sc2.ids.unit_typeid import UnitTypeId
+
+    units = getattr(bot, "units", None)
+    if units is None:
+        return 0
+    n = 0
+    try:
+        items = list(units)
+    except TypeError:
+        return 0
+    for u in items:
+        tid = getattr(u, "type_id", None)
+        if tid in (UnitTypeId.ROACH, UnitTypeId.ROACHBURROWED) and bool(
+            getattr(u, "is_ready", True)
+        ):
+            n += 1
+    return n
+
+
+def _live_lair_started(bot: Any) -> bool:
+    """
+    True when Lair/Hive exists or is morphing / already_pending.
+
+    Planner ARMY_TECH uses ``world.total('LAIR')`` (pending counts). Executor
+    used to only see finished ``type_id == LAIR`` structures → every frame
+    requested a 3rd Hatch, hit the block, and flooded the console.
+    """
+    from sc2.ids.unit_typeid import UnitTypeId
+
+    structures = getattr(bot, "structures", None)
+    if structures is not None:
+        try:
+            for s in list(structures):
+                tid = getattr(s, "type_id", None)
+                if tid in (UnitTypeId.LAIR, UnitTypeId.HIVE):
+                    return True
+        except TypeError:
+            pass
+    already = getattr(bot, "already_pending", None)
+    if callable(already):
+        try:
+            if int(already(UnitTypeId.LAIR) or 0) > 0:
+                return True
+            if int(already(UnitTypeId.HIVE) or 0) > 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _live_warren_started(bot: Any) -> bool:
+    from sc2.ids.unit_typeid import UnitTypeId
+
+    structures = getattr(bot, "structures", None)
+    if structures is not None:
+        try:
+            for s in list(structures):
+                if getattr(s, "type_id", None) == UnitTypeId.ROACHWARREN:
+                    return True
+        except TypeError:
+            pass
+    already = getattr(bot, "already_pending", None)
+    if callable(already):
+        try:
+            if int(already(UnitTypeId.ROACHWARREN) or 0) > 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def executor_blocks_third_pre_army_tech(bot: Any) -> bool:
-    """True → refuse Hatchery beyond 2 until lair/tech phase (contain 3rd)."""
+    """True → refuse Hatchery beyond 2 until ARMY_TECH (warren+20 Roaches+Lair)."""
     from src.teacher.milestones import uses_expand_saturate_warren
 
     strategy = str(getattr(bot, "_teacher_strategy", "") or "")
@@ -284,49 +471,27 @@ def executor_blocks_third_pre_army_tech(bot: Any) -> bool:
     th = live_game_townhalls_started(bot)
     if th < 2:
         return False  # Natural expand still allowed.
-    # Mirror roach_transition_phase without a WorldState: block until Lair started
-    # and 20 Roaches ready (ARMY_TECH).
-    structures = getattr(bot, "structures", None) or []
-    units = getattr(bot, "units", None) or []
-    from sc2.ids.unit_typeid import UnitTypeId
-
-    warren = sum(
-        1
-        for s in list(structures)
-        if getattr(s, "type_id", None) == UnitTypeId.ROACHWARREN
-    )
-    lair = sum(
-        1
-        for s in list(structures)
-        if getattr(s, "type_id", None) in (UnitTypeId.LAIR, UnitTypeId.HIVE)
-    )
-    roaches = sum(
-        1
-        for u in list(units)
-        if getattr(u, "type_id", None) == UnitTypeId.ROACH
-        and bool(getattr(u, "is_ready", True))
-    )
-    if warren < 1 or roaches < 20 or lair < 1:
+    # E4: mined-out / fading local field → never refuse the next Hatch.
+    # Ultralove contain sat on 2-base after "Mineral field depleted" because
+    # this gate waited on Lair/20 Roaches while income died.
+    # ``is True`` — MagicMock bots must not look like E4 income crisis.
+    if getattr(bot, "_needs_base_replace", False) is True:
+        return False
+    # Same gate as ``roach_transition_phase`` → ARMY_TECH.
+    if not _live_warren_started(bot):
+        return True
+    if _live_roach_count(bot) < 20:
+        return True
+    if not _live_lair_started(bot):
         return True
     return False
 
 
 def executor_blocks_lair_pre_roach_ball(bot: Any) -> bool:
-    """True → Lair illegal until 20 ready Roaches."""
+    """True → Lair illegal until 20 ready Roaches (incl. burrowed)."""
     from src.teacher.milestones import uses_expand_saturate_warren
 
     strategy = str(getattr(bot, "_teacher_strategy", "") or "")
     if not uses_expand_saturate_warren(strategy):
         return False
-    units = getattr(bot, "units", None)
-    if units is None:
-        return True
-    from sc2.ids.unit_typeid import UnitTypeId
-
-    roaches = sum(
-        1
-        for u in list(units)
-        if getattr(u, "type_id", None) == UnitTypeId.ROACH
-        and bool(getattr(u, "is_ready", True))
-    )
-    return roaches < 20
+    return _live_roach_count(bot) < 20

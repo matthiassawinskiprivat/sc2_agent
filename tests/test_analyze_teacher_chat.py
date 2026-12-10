@@ -119,6 +119,40 @@ def test_parse_no_placement_and_no_builder_chat():
     assert warren["structure"] == "ROACHWARREN"
 
 
+def test_parse_bo_block_and_baneling_morph_chat():
+    third = parse_teacher_chat(
+        "block HATCHERY 3rd — finish warren/Roach ball/Lair first"
+    )
+    assert third is not None
+    assert third["kind"] == "bo_block"
+    assert third["body"].upper().startswith("HATCHERY")
+    assert "3rd" in third["body"].lower() or "3RD" in third["body"].upper()
+
+    morph = parse_teacher_chat(
+        "baneling morph issued 0/4 (nest up, bank ok, ability_id=4119)"
+    )
+    assert morph is not None
+    assert morph["kind"] == "bo_block"
+    assert morph["reason_key"] == "baneling_morph_issued_zero"
+    assert morph["ability_id"] == 4119
+
+
+def test_chat_third_hatch_blocked_flag():
+    events = [
+        ChatEvent(
+            t=400.0,
+            loop=9000,
+            player_id=1,
+            message=(
+                "block HATCHERY 3rd — finish warren/Roach ball/Lair first"
+            ),
+        ),
+    ]
+    summary = summarize_chat(events)
+    flags = diagnose_chat(summary, samples=[], engagements=[])
+    assert "chat_third_hatch_blocked" in flags
+
+
 def test_chat_nest_placement_fail_flag():
     events = [
         ChatEvent(
@@ -279,6 +313,96 @@ def test_chat_tip12_ok_before_roach_wave():
     assert "chat_tip12_blocks_roach_push" not in flags
 
 
+def test_chat_roach_push_recalled_vs_air_flag():
+    """L34: PUSH → home_under_attack with Roaches + Mutas (Ultralove)."""
+    events = [
+        ChatEvent(
+            t=500.0,
+            loop=11200,
+            player_id=1,
+            message=(
+                "roach_transition ATTACK at (100,50) — pushing main"
+            ),
+        ),
+        ChatEvent(
+            t=540.0,
+            loop=12100,
+            player_id=1,
+            message=(
+                "roach_transition DEFEND at (20,20) — defending home"
+            ),
+        ),
+    ]
+    summary = summarize_chat(events)
+    samples = [
+        Sample(
+            t=540.0,
+            loop=12100,
+            own_army_n=40,
+            enemy_combat_n=8,
+            own_workers=30,
+            own_bases=2,
+            idle_workers=0,
+            own_comp={"ROACH": 40},
+            enemy_comp={"MUTALISK": 8},
+            own_hp=4000.0,
+            enemy_hp=800.0,
+            contact=False,
+            local_own=40,
+            local_enemy=0,
+            near_structure_own=0,
+            own_cx=50.0,
+            own_cy=50.0,
+            enemy_cx=None,
+            enemy_cy=None,
+            dist_to_enemy_main=40.0,
+            upgrades=("TUNNELINGCLAWS", "BURROW"),
+        )
+    ]
+    flags = diagnose_chat(summary, samples=samples, engagements=[])
+    assert "chat_roach_push_recalled_vs_air" in flags
+
+
+def test_chat_home_defend_without_prior_push_ok():
+    """Home DEFEND alone is fine — L34 flag needs a prior PUSH chat line."""
+    events = [
+        ChatEvent(
+            t=300.0,
+            loop=6700,
+            player_id=1,
+            message="roach_transition DEFEND at (20,20) — defending home",
+        )
+    ]
+    summary = summarize_chat(events)
+    samples = [
+        Sample(
+            t=300.0,
+            loop=6700,
+            own_army_n=40,
+            enemy_combat_n=8,
+            own_workers=30,
+            own_bases=2,
+            idle_workers=0,
+            own_comp={"ROACH": 40},
+            enemy_comp={"MUTALISK": 8},
+            own_hp=4000.0,
+            enemy_hp=800.0,
+            contact=False,
+            local_own=40,
+            local_enemy=0,
+            near_structure_own=0,
+            own_cx=20.0,
+            own_cy=20.0,
+            enemy_cx=None,
+            enemy_cy=None,
+            dist_to_enemy_main=80.0,
+            upgrades=("TUNNELINGCLAWS",),
+        )
+    ]
+    flags = diagnose_chat(summary, samples=samples, engagements=[])
+    assert "chat_roach_push_recalled_vs_air" not in flags
+
+
 def test_collect_state_chat_reads_python_sc2_messages():
     state = SimpleNamespace(
         chat=[
@@ -423,6 +547,59 @@ def test_analyze_post_switch_clean_expand_no_flags():
     flags, detail = analyze_post_switch_expand(summary, samples)
     assert detail["drones_gained_1base"] == 0
     assert flags == []
+
+
+def test_analyze_post_switch_pause_at_twelve_is_not_a_stall():
+    """PRE_EXPAND 10→12 while banking Hatch must not flag drone-before-expand."""
+    from tools.analyze_teacher_replay import analyze_post_switch_expand
+
+    summary = summarize_chat(
+        [
+            ChatEvent(
+                t=100.0,
+                loop=2000,
+                player_id=1,
+                message="switch → roach_transition",
+            )
+        ]
+    )
+    samples = [
+        Sample(
+            t=t,
+            loop=int(t * 22.4),
+            own_army_n=10,
+            enemy_combat_n=0,
+            own_workers=workers,
+            own_bases=bases,
+            idle_workers=0,
+            own_comp={"ZERGLING": 10},
+            enemy_comp={},
+            own_hp=350.0,
+            enemy_hp=0.0,
+            contact=False,
+            local_own=10,
+            local_enemy=0,
+            near_structure_own=0,
+            own_cx=50.0,
+            own_cy=50.0,
+            enemy_cx=None,
+            enemy_cy=None,
+            dist_to_enemy_main=40.0,
+            workers_on_gas=0,
+            structures={"HATCHERY": bases, "EXTRACTOR": 1},
+        )
+        for t, workers, bases in (
+            (100.0, 10, 1),
+            (120.0, 11, 1),
+            (140.0, 12, 1),
+            (145.0, 12, 2),
+        )
+    ]
+    flags, detail = analyze_post_switch_expand(summary, samples)
+    assert detail["drones_gained_1base"] == 2
+    assert detail["peak_drones_1base"] == 12
+    assert "post_switch_drone_before_expand" not in flags
+    assert "post_switch_drone_overshoot" not in flags
 
 
 def test_write_report_includes_chat_section(tmp_path: Path):

@@ -244,6 +244,30 @@ def test_attack_prefers_over_defend_when_both():
     assert float(cmds[0].target_pos.x) == 100.0
 
 
+def test_roach_contain_expand_gap_beats_queens_on_one_base_with_larva():
+    """E5 demotion is 2+ bases only — 1-base natural stays ahead of queens."""
+    goals = load_strategies()["roach_contain"].goals
+    world = WorldState(
+        minerals=400,
+        vespene=120,
+        larva=5,
+        supply_left=20,
+        unit_counts={"DRONE": 14},
+        structure_counts={
+            "HATCHERY": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+        },
+        townhall_count=1,
+        expansion_slots=8,
+        enemy_expansion_slots=1,
+    )
+    sel = select_gaps(gaps_from_strategy(world, goals))
+    assert sel.macro is not None
+    assert sel.macro.kind == "EXPAND"
+    assert sel.macro.goal_id == "expand_natural"
+
+
 def test_roach_contain_planner_expands_before_warren_on_one_base():
     """1-base with bank → EXPAND primary; never warren/gas first."""
     from src.teacher.economy_planner import MacroPreference
@@ -451,7 +475,7 @@ def test_roach_contain_expand_gap_before_warren_on_one_base():
 
 
 def test_roach_contain_planner_drones_then_army_at_cap():
-    """Under cap → DRONE; at cap with floor met → ARMY."""
+    """Under cap → DRONE; at cap with modest bank → ARMY; stranded bank → EXPAND."""
     from src.teacher.economy_planner import MacroPreference
 
     switcher = make_switcher("roach_contain")
@@ -483,16 +507,18 @@ def test_roach_contain_planner_drones_then_army_at_cap():
     assert r1.macro is not None
     assert r1.macro.unit_type_id.name == "DRONE"
 
+    # Scaled max_ext = 2*3 bases = 6 — fill extractors so want_extractor does
+    # not steal the army macro. drone_cap = 16*3 + 3*6 = 66.
     at_cap = WorldState(
-        minerals=500,
+        minerals=400,
         vespene=200,
         larva=10,
         supply_left=40,
-        unit_counts={"DRONE": 57, "ROACH": 20},
+        unit_counts={"DRONE": 66, "ROACH": 20},
         structure_counts={
             "HATCHERY": 2,
             "SPAWNINGPOOL": 1,
-            "EXTRACTOR": 3,
+            "EXTRACTOR": 6,
             "ROACHWARREN": 1,
             "LAIR": 1,
         },
@@ -507,3 +533,30 @@ def test_roach_contain_planner_drones_then_army_at_cap():
     assert r2.economy_intent.macro_preference == MacroPreference.ARMY
     assert r2.macro is not None
     assert r2.macro.unit_type_id.name == "ROACH"
+
+    banked = WorldState(
+        minerals=800,
+        vespene=200,
+        larva=0,  # E7: with larva army wins; expand when larva-starved (E1/E5)
+        supply_left=40,
+        unit_counts={"DRONE": 66, "ROACH": 40},
+        structure_counts={
+            "HATCHERY": 2,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 6,
+            "ROACHWARREN": 1,
+            "LAIR": 1,
+        },
+        townhall_count=3,
+        upgrades={"GLIALRECONSTITUTION", "BURROW", "TUNNELINGCLAWS"},
+        game_loop=5000,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+        expansion_slots=10,
+        enemy_expansion_slots=3,
+    )
+    r3 = kernel.step(banked)
+    assert r3.economy_intent is not None
+    assert r3.economy_intent.macro_preference == MacroPreference.EXPAND_BANK
+    assert r3.macro is not None
+    assert r3.macro.command_type.name == "EXPAND"

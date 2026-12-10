@@ -21,6 +21,8 @@ goals:
     type: have
     unit: SPAWNINGPOOL
     count: 1
+    # E8: stock tech — rebuild if destroyed (gap also boosts to prio 4 in code).
+    priority: 8
 
   # Opening extractor exists from ling_rush; planner keeps gas=0 until warren.
   - id: extractor
@@ -93,6 +95,20 @@ goals:
         EXTRACTOR: 2
     priority: 43
 
+  # Multi-base gas after Lair — planner scales seats; YAML backs want_extractor.
+  - id: extractors_per_base
+    type: have
+    unit: EXTRACTOR
+    count: 2
+    count_per: HATCHERY
+    after:
+      ready:
+        LAIR: 1
+        EXTRACTOR: 2
+    when:
+      minerals_gte: 501
+    priority: 12
+
   - id: lair
     type: have
     unit: LAIR
@@ -105,6 +121,88 @@ goals:
     when:
       townhall_gte: 2
     priority: 11
+
+  # L49: Siege Tanks → Overlord speed ASAP after Lair (vision posts).
+  - id: overlord_speed_vs_tanks
+    type: research
+    upgrade: OVERLORDSPEED
+    after:
+      ready:
+        LAIR: 1
+    when:
+      enemy_siege_tanks: true
+    priority: 7
+
+  # Hatch-side after Lair — after Glial (10) so warren upgrades keep the
+  # macro slot; OL speed still beats army compose (14).
+  - id: overlord_speed
+    type: research
+    upgrade: OVERLORDSPEED
+    after:
+      ready:
+        LAIR: 1
+    priority: 12
+
+  # L43: cloaked / burrowed (DT, Lurkers, …) → Overseers (1 per 5) + keep with army.
+  - id: overlord_speed_vs_cloak
+    type: research
+    upgrade: OVERLORDSPEED
+    after:
+      ready:
+        LAIR: 1
+    when:
+      enemy_cloak: true
+    priority: 7
+
+  - id: overseer_vs_cloak
+    type: have
+    unit: OVERSEER
+    count: 1
+    count_from: ENEMY_CLOAKED
+    after:
+      ready:
+        LAIR: 1
+        OVERLORD: 1
+    when:
+      enemy_cloak: true
+    priority: 8
+
+  # L44: enemy air → home Hydra Den (L34 = do not stall the *push* mid-map).
+  - id: hydra_den
+    type: have
+    unit: HYDRALISKDEN
+    count: 1
+    after:
+      ready:
+        LAIR: 1
+        SPAWNINGPOOL: 1
+    when:
+      enemy_air: true
+      minerals_gte: 500
+    priority: 9
+
+  - id: hydras_anti_air
+    type: have
+    unit: HYDRALISK
+    count: 8
+    count_from: ENEMY_AIR
+    after:
+      ready:
+        HYDRALISKDEN: 1
+    when:
+      enemy_air: true
+    # Beat Glial (10) only after Den exists; Den itself is 9.
+    priority: 10
+
+  - id: army_anti_air
+    type: compose
+    units: [HYDRALISK, ROACH]
+    after:
+      ready:
+        HYDRALISKDEN: 1
+    when:
+      enemy_air: true
+    priority: 14
 
   # Upgrades beat army (10–12 < 14); order Glial → Burrow → Claws.
   # Roaches spend leftover minerals/gas when an upgrade is not affordable.
@@ -138,6 +236,19 @@ goals:
       upgrade_started: BURROW
     priority: 12
 
+  # After Lair + Roach ball: spend stranded minerals on 3rd+ (planner
+  # MacroPreference.EXPAND_BANK is the authority; YAML backs it up).
+  - id: expand_bank_spend
+    type: expand_map
+    after:
+      ready:
+        LAIR: 1
+        ROACH: 20
+    when:
+      townhall_gte: 2
+      minerals_gte: 500
+    priority: 12
+
   - id: queens_per_base
     type: have
     unit: QUEEN
@@ -157,7 +268,8 @@ goals:
         QUEEN: 1
     priority: 19
 
-  # Full army push only after the Roach upgrade suite (not at 20 Roaches).
+  # YAML floor: upgrades + 20 Roaches. Kernel also opens on supply-block ≥20
+  # (L20) so a maxed ball does not HOLD at home through Claws research.
   - id: attack
     type: attack_main
     when:

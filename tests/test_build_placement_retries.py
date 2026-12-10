@@ -120,6 +120,114 @@ def test_roach_warren_skips_mineral_corridor_pool_offsets():
     asyncio.run(_run())
 
 
+def test_baneling_nest_never_between_hatch_and_minerals():
+    """Baneling Nest must not sit on the Hatch↔mineral drone corridor."""
+
+    async def _run():
+        hatch = Point2((20.0, 20.0))
+        minerals = [_mineral(20.0, 30.0), _mineral(22.0, 30.0)]
+        corridor = Point2((21.0, 25.0))  # between hatch and minerals
+        safe = Point2((14.0, 14.0))  # SW, off mineral line
+        pool_pos = Point2((22.0, 22.0))  # near corridor — pool offsets may hit it
+
+        bot = MagicMock()
+        bot.workers = [MagicMock(tag=1, is_idle=True, is_carrying_vespene=False)]
+        bot.workers[0].build = MagicMock(return_value="build_cmd")
+        bot.townhalls = MagicMock()
+        bot.townhalls.first.position = hatch
+        bot.can_afford = MagicMock(return_value=True)
+        bot.tech_requirement_progress = MagicMock(return_value=1.0)
+        bot.do = MagicMock()
+        bot.mineral_field = minerals
+        # Engine keeps offering the mineral-corridor cell — must keep rejecting.
+        bot.find_placement = AsyncMock(return_value=corridor)
+
+        async def _can_place(_stype, cand):
+            # Only corridor + safe are "placeable"; filter must pick safe.
+            return cand.distance_to(corridor) < 0.5 or cand.distance_to(safe) < 0.5
+
+        bot.can_place_single = AsyncMock(side_effect=_can_place)
+
+        pool = MagicMock()
+        pool.position = pool_pos
+        ready = MagicMock()
+        ready.__iter__ = lambda self: iter([pool])
+        group = MagicMock()
+        group.ready = ready
+        bot.structures = MagicMock(return_value=group)
+
+        ex = TeacherExecutor()
+        ex._placement_near_point = MagicMock(return_value=safe)
+        ex._pick_builder = MagicMock(return_value=bot.workers[0])
+        ex._should_skip_once_structure = MagicMock(return_value=False)
+        ex._home_gas_target = MagicMock(return_value=None)
+
+        await ex._build(bot, UnitTypeId.BANELINGNEST)
+        bot.do.assert_called()
+        placed = bot.workers[0].build.call_args[0][1]
+        assert isinstance(placed, Point2)
+        from src.teacher.executor import blocks_base_worker_paths
+
+        assert not blocks_base_worker_paths(
+            placed, hatch=hatch, minerals=minerals, gas=None
+        )
+        assert placed.distance_to(corridor) > 2.0
+        assert blocks_base_worker_paths(
+            corridor, hatch=hatch, minerals=minerals, gas=None
+        )
+
+    asyncio.run(_run())
+
+
+def test_baneling_nest_find_placement_rejects_mineral_corridor():
+    """When can_place finds nothing, find_placement corridor hits are skipped."""
+
+    async def _run():
+        hatch = Point2((20.0, 20.0))
+        minerals = [_mineral(20.0, 30.0), _mineral(22.0, 30.0)]
+        bad = Point2((20.5, 25.0))
+        good = Point2((14.0, 14.0))
+        pool_pos = Point2((18.0, 18.0))
+
+        bot = MagicMock()
+        bot.workers = [MagicMock(tag=1, is_idle=True, is_carrying_vespene=False)]
+        bot.workers[0].build = MagicMock(return_value="build_cmd")
+        bot.townhalls = MagicMock()
+        bot.townhalls.first.position = hatch
+        bot.can_afford = MagicMock(return_value=True)
+        bot.tech_requirement_progress = MagicMock(return_value=1.0)
+        bot.do = MagicMock()
+        bot.mineral_field = minerals
+        bot.can_place_single = AsyncMock(return_value=False)
+        bot.find_placement = AsyncMock(side_effect=[bad, bad, good])
+
+        pool = MagicMock()
+        pool.position = pool_pos
+        ready = MagicMock()
+        ready.__iter__ = lambda self: iter([pool])
+        group = MagicMock()
+        group.ready = ready
+        bot.structures = MagicMock(return_value=group)
+
+        ex = TeacherExecutor()
+        ex._placement_near_point = MagicMock(return_value=Point2((14.0, 14.0)))
+        ex._pick_builder = MagicMock(return_value=bot.workers[0])
+        ex._should_skip_once_structure = MagicMock(return_value=False)
+        ex._home_gas_target = MagicMock(return_value=None)
+
+        await ex._build(bot, UnitTypeId.BANELINGNEST)
+        bot.do.assert_called()
+        placed = bot.workers[0].build.call_args[0][1]
+        assert placed == good
+        from src.teacher.executor import blocks_mineral_worker_path
+
+        assert not blocks_mineral_worker_path(
+            placed, hatch=hatch, minerals=minerals
+        )
+
+    asyncio.run(_run())
+
+
 def test_pool_find_placement_rejects_mineral_path_result():
     """Spawning Pool find_placement must not accept a mineral-corridor cell."""
 

@@ -278,7 +278,7 @@ def test_no_latch_while_main_townhall_stands():
 
 
 def test_no_latch_when_pack_outside_main_vision():
-    """L22: tip 20 tiles from start must not fog-clear the main."""
+    """L22 latch: tip 20 tiles from start must not fog-clear the main."""
     bot = _bot()
     pack = [_ling(tag=1, x=80.0, y=100.0)]  # ~20 from (100,100)
     assert (
@@ -290,7 +290,7 @@ def test_no_latch_when_pack_outside_main_vision():
 
 
 def test_no_latch_while_other_enemy_townhall_visible():
-    """L22: visible natural Nexus ⇒ do not latch mop while main may stand in fog."""
+    """L22 latch: visible natural Nexus ⇒ do not latch mop while main may stand in fog."""
     bot = _bot()
     natural = _enemy_th(tag=9, type_id=UnitTypeId.NEXUS, x=90.0, y=70.0)
     pack = [_ling(tag=1, x=98.0, y=98.0)]
