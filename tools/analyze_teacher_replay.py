@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 # Engagement heuristics
 SAMPLE_EVERY_LOOPS = 16  # ~1s at faster
 CURVE_EVERY_LOOPS = 112  # ~5s
+COMPOSITION_EVERY_S = 30.0  # own unit census, including workers and structures
 MIN_OWN_ARMY = 6
 CONTACT_RADIUS = 15.0
 ENGAGE_END_GRACE_S = 4.0
@@ -101,6 +102,164 @@ _L34_AIR_TYPES = frozenset({"MUTALISK", "BROODLORD", "CORRUPTOR", "VIPER"})
 DEFAULT_REPLAY_DIR = ROOT / "replays" / "teacher_matrix"
 DEFAULT_OUT_DIR = ROOT / "artifacts" / "teacher_matrix" / "combat"
 
+# Replay UI starts at 1x ("Faster"). Each increase steps 1x → 2x → 4x → 8x.
+REPLAY_PLAYBACK_SPEED = 8
+_REPLAY_SPEED_STEPS = (1, 2, 4, 8)
+
+
+def replay_speed_increase_count(target: int = REPLAY_PLAYBACK_SPEED) -> int:
+    """How many '+' presses raise default 1x playback to ``target`` (2, 4, or 8)."""
+    if target not in _REPLAY_SPEED_STEPS:
+        raise ValueError(f"Replay playback speed must be one of {_REPLAY_SPEED_STEPS}, got {target}")
+    return _REPLAY_SPEED_STEPS.index(target)
+
+
+def _sc2_hwnd_for_pid(pid: int) -> int:
+    """Visible top-level window owned by the analyzer's StarCraft II process."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    found: List[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if int(owner.value) == int(pid) and user32.IsWindowVisible(hwnd):
+            found.append(int(hwnd))
+            return False
+        return True
+
+    user32.EnumWindows(_callback, 0)
+    return found[0] if found else 0
+
+
+def _send_replay_speed_increase() -> None:
+    """Press numpad + (layout-independent replay speed-up)."""
+    import ctypes
+    from ctypes import wintypes
+
+    vk_add = 0x6B
+    keyeventf_keyup = 0x0002
+    input_keyboard = 1
+    ulong_ptr = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
+
+    class _MouseInput(ctypes.Structure):
+        _fields_ = [
+            ("dx", wintypes.LONG),
+            ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ulong_ptr),
+        ]
+
+    class _KeybdInput(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wintypes.WORD),
+            ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ulong_ptr),
+        ]
+
+    class _HardwareInput(ctypes.Structure):
+        _fields_ = [
+            ("uMsg", wintypes.DWORD),
+            ("wParamL", wintypes.WORD),
+            ("wParamH", wintypes.WORD),
+        ]
+
+    class _InputUnion(ctypes.Union):
+        _fields_ = [("mi", _MouseInput), ("ki", _KeybdInput), ("hi", _HardwareInput)]
+
+    class _Input(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("union", _InputUnion)]
+
+    scan = ctypes.windll.user32.MapVirtualKeyW(vk_add, 0)
+    down = _Input(type=input_keyboard, union=_InputUnion(ki=_KeybdInput(vk_add, scan, 0, 0, 0)))
+    up = _Input(
+        type=input_keyboard,
+        union=_InputUnion(ki=_KeybdInput(vk_add, scan, keyeventf_keyup, 0, 0)),
+    )
+    ctypes.windll.user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_Input))
+    ctypes.windll.user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_Input))
+
+
+def _focus_sc2_window(hwnd: int) -> bool:
+    """Bring the analyzer's StarCraft II window to the foreground."""
+    import ctypes
+    import time
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    if int(user32.GetForegroundWindow()) == int(hwnd):
+        return True
+
+    fg = user32.GetForegroundWindow()
+    current = kernel32.GetCurrentThreadId()
+    fg_thread = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    target_thread = user32.GetWindowThreadProcessId(hwnd, None)
+    if fg_thread:
+        user32.AttachThreadInput(current, fg_thread, True)
+    if target_thread:
+        user32.AttachThreadInput(current, target_thread, True)
+    user32.BringWindowToTop(hwnd)
+    user32.SetForegroundWindow(hwnd)
+    if fg_thread:
+        user32.AttachThreadInput(current, fg_thread, False)
+    if target_thread:
+        user32.AttachThreadInput(current, target_thread, False)
+    time.sleep(0.05)
+    if int(user32.GetForegroundWindow()) == int(hwnd):
+        return True
+
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return False
+    user32.SetCursorPos(int(rect.left) + 80, int(rect.top) + 12)
+    user32.mouse_event(0x0002, 0, 0, 0, 0)
+    user32.mouse_event(0x0004, 0, 0, 0, 0)
+    time.sleep(0.08)
+    return int(user32.GetForegroundWindow()) == int(hwnd)
+
+
+def apply_replay_playback_speed(
+    pid: Optional[int],
+    *,
+    target: int = REPLAY_PLAYBACK_SPEED,
+) -> bool:
+    """
+    Set observer playback to ``target`` (default 8x) on the analyzer's SC2 window.
+
+    Returns True once the speed-up keys were sent to that window.
+    """
+    import sys
+    import time
+
+    if sys.platform != "win32" or not pid:
+        return False
+    presses = replay_speed_increase_count(target)
+    if presses <= 0:
+        return True
+
+    import ctypes
+
+    hwnd = _sc2_hwnd_for_pid(int(pid))
+    if not hwnd:
+        return False
+    if not _focus_sc2_window(hwnd):
+        return False
+    if int(ctypes.windll.user32.GetForegroundWindow()) != int(hwnd):
+        return False
+    for _ in range(presses):
+        _send_replay_speed_increase()
+        time.sleep(0.08)
+    return True
+
 _TECH_STRUCTURES = frozenset(
     {
         "BANELINGNEST",
@@ -141,6 +300,8 @@ class Sample:
     dist_to_enemy_main: Optional[float]
     minerals: int = 0
     vespene: int = 0
+    supply_used: int = 0
+    supply_cap: int = 0
     structures: Dict[str, int] = field(default_factory=dict)
     overlord_n: int = 0
     overlord_min_dist_enemy: Optional[float] = None
@@ -969,6 +1130,145 @@ def composition(units: Sequence[Any]) -> Dict[str, int]:
     return dict(sorted(c.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
+def own_units_for_composition(
+    units: Sequence[Any], structures: Optional[Sequence[Any]] = None
+) -> List[Any]:
+    """Own units for the periodic census, including structures once each."""
+    by_tag: Dict[int, Any] = {}
+    untagged: List[Any] = []
+    for unit in list(units or []) + list(structures or []):
+        tag = getattr(unit, "tag", None)
+        if tag is None:
+            untagged.append(unit)
+            continue
+        try:
+            by_tag[int(tag)] = unit
+        except (TypeError, ValueError):
+            untagged.append(unit)
+    return list(by_tag.values()) + untagged
+
+
+def composition_snapshot_due(
+    t: float, last_capture_t: Optional[float], *, every_s: float = COMPOSITION_EVERY_S
+) -> bool:
+    """True on the first sample and then every ``every_s`` in-game seconds."""
+    if last_capture_t is None:
+        return True
+    return float(t) + 1e-9 >= float(last_capture_t) + float(every_s)
+
+
+def composition_timeline_row(
+    t: float,
+    units: Sequence[Any],
+    *,
+    upgrades: Sequence[str] = (),
+    researching: Sequence[Dict[str, Any]] = (),
+) -> Dict[str, Any]:
+    """One census row: type counts plus every completed and in-progress upgrade."""
+    return {
+        "t": round(float(t), 1),
+        "t_fmt": format_time(t),
+        "units": composition(units),
+        "upgrades": [str(name).upper() for name in upgrades],
+        "researching": [dict(row) for row in researching],
+    }
+
+
+_RESEARCH_BY_ABILITY: Optional[Dict[int, str]] = None
+
+
+def research_ability_upgrade_map() -> Dict[int, str]:
+    """Map research ability ids to upgrade names."""
+    global _RESEARCH_BY_ABILITY
+    if _RESEARCH_BY_ABILITY is not None:
+        return _RESEARCH_BY_ABILITY
+    mapping: Dict[int, str] = {}
+    try:
+        from sc2.dicts.unit_research_abilities import RESEARCH_INFO
+    except Exception:
+        _RESEARCH_BY_ABILITY = mapping
+        return mapping
+    for upgrades in RESEARCH_INFO.values():
+        for upgrade, info in upgrades.items():
+            ability = info.get("ability") if isinstance(info, dict) else None
+            if ability is None:
+                continue
+            name = str(getattr(upgrade, "name", upgrade) or "").upper()
+            try:
+                mapping[int(getattr(ability, "value", ability))] = name
+            except (TypeError, ValueError):
+                continue
+    _RESEARCH_BY_ABILITY = mapping
+    return mapping
+
+
+def _ability_ids(ability: Any) -> List[int]:
+    ids: List[int] = []
+    for attr in ("id", "exact_id", "ability_id"):
+        raw = getattr(ability, attr, None)
+        if raw is None:
+            continue
+        try:
+            ids.append(int(getattr(raw, "value", raw)))
+        except (TypeError, ValueError):
+            continue
+    return ids
+
+
+def collect_upgrades_in_progress(units: Sequence[Any]) -> List[Dict[str, Any]]:
+    """Upgrades currently researching on own structures, with progress 0–1."""
+    mapping = research_ability_upgrade_map()
+    found: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for unit in units or []:
+        try:
+            orders = list(getattr(unit, "orders", None) or [])
+        except Exception:
+            continue
+        for order in orders:
+            ability = getattr(order, "ability", None)
+            if ability is None:
+                continue
+            name = None
+            for ability_id in _ability_ids(ability):
+                name = mapping.get(ability_id)
+                if name:
+                    break
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            progress = getattr(order, "progress", None)
+            found.append(
+                {
+                    "name": name,
+                    "progress": round(float(progress), 3) if progress is not None else None,
+                    "structure": type_name(unit),
+                }
+            )
+    return found
+
+
+def note_new_upgrades(
+    timeline: List[Dict[str, Any]],
+    seen: Set[str],
+    names: Sequence[str],
+    t: float,
+) -> None:
+    """Append each newly completed upgrade with the time it was first seen."""
+    for name in names:
+        key = str(name or "").upper()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        timeline.append(
+            {
+                "name": key,
+                "t": round(float(t), 1),
+                "t_fmt": format_time(t),
+            }
+        )
+
+
 def roach_count(comp: Optional[Dict[str, int]]) -> int:
     """Surface + burrowed Roaches in a composition dict."""
     c = comp or {}
@@ -1413,6 +1713,26 @@ def peak_surplus_workers(samples: Sequence[Sample]) -> int:
 
 def max_bases(samples: Sequence[Sample]) -> int:
     return max((int(s.own_bases) for s in samples), default=0)
+
+
+def read_supply(bot: Any) -> tuple[int, int]:
+    """Return ``(supply_used, supply_cap)`` from the observer bot."""
+    used = getattr(bot, "supply_used", None)
+    cap = getattr(bot, "supply_cap", None)
+    common = getattr(getattr(bot, "state", None), "common", None)
+    if used is None and common is not None:
+        used = getattr(common, "food_used", 0)
+    if cap is None and common is not None:
+        cap = getattr(common, "food_cap", 0)
+    return int(used or 0), int(cap or 0)
+
+
+def supply_curve_fields(sample: Sample) -> Dict[str, int]:
+    """Supply values stored on each report curve row."""
+    return {
+        "supply_used": int(getattr(sample, "supply_used", 0) or 0),
+        "supply_cap": int(getattr(sample, "supply_cap", 0) or 0),
+    }
 
 
 def bank_skew_seconds(
@@ -2079,6 +2399,8 @@ def write_report(
     out_md: Path,
     chat_events: Optional[Sequence[ChatEvent]] = None,
     teacher_player_id: int = 1,
+    composition_timeline: Optional[Sequence[Dict[str, Any]]] = None,
+    upgrade_timeline: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     flags = diagnose_game(samples, engagements)
     chat_summary = summarize_chat(
@@ -2160,6 +2482,12 @@ def write_report(
         "max_bases": bases,
         "peak_minerals": peak_mins,
         "peak_vespene": peak_gas,
+        "peak_supply_used": max(
+            (int(getattr(s, "supply_used", 0) or 0) for s in samples), default=0
+        ),
+        "peak_supply_cap": max(
+            (int(getattr(s, "supply_cap", 0) or 0) for s in samples), default=0
+        ),
         "bank_gas_starved_s": gas_skew_s,
         "bank_minerals_starved_s": min_skew_s,
         "floating_bank_s": round(floating_bank_seconds(samples), 1),
@@ -2180,6 +2508,13 @@ def write_report(
         "chat": chat_summary,
         "post_switch_eco": post_switch_eco,
         "curve": list(curve),
+        "composition_timeline": list(composition_timeline or []),
+        "upgrade_timeline": list(upgrade_timeline or []),
+        "all_upgrades": [
+            str(row.get("name"))
+            for row in (upgrade_timeline or [])
+            if row.get("name")
+        ],
         "sample_count": len(samples),
     }
     out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -2207,6 +2542,8 @@ def write_report(
         f"- bank: peak **{peak_mins}m / {peak_gas}g** "
         f"(gas-starved {gas_skew_s}s, mineral-starved {min_skew_s}s, "
         f"floating both {report['floating_bank_s']}s)",
+        f"- supply: peak used **{report['peak_supply_used']}** / "
+        f"peak cap **{report['peak_supply_cap']}**",
         f"- depleted_no_expand: **{report['depleted_no_expand_s']}s** "
         f"(local mineral nadir {report['min_local_minerals_nadir']})",
         f"- claws / home-guard: peak burrowed Roaches **{peak_burrowed}**, "
@@ -2319,19 +2656,69 @@ def write_report(
                 "",
             ]
         )
+    timeline = list(composition_timeline or [])
+    lines.extend(
+        [
+            "## Composition (every 30 in-game seconds)",
+            "",
+            "Own units, including workers, structures, larva, Overlords, and Overseers.",
+            "",
+        ]
+    )
+    if not timeline:
+        lines.append("_No composition snapshots._")
+        lines.append("")
+    else:
+        lines.extend(
+            [
+                "| t | units | upgrades | researching |",
+                "|---|-------|----------|-------------|",
+            ]
+        )
+        for row in timeline:
+            lines.append(
+                f"| {row.get('t_fmt', '-')} | `{row.get('units') or {}}` | "
+                f"`{row.get('upgrades') or []}` | `{row.get('researching') or []}` |"
+            )
+        lines.append("")
+
+    upgrades_seen = list(upgrade_timeline or [])
+    lines.extend(
+        [
+            "## Upgrades",
+            "",
+            "Every completed upgrade, with the time it was first seen.",
+            "",
+        ]
+    )
+    if not upgrades_seen:
+        lines.append("_No completed upgrades recorded._")
+        lines.append("")
+    else:
+        lines.extend(
+            [
+                "| t | upgrade |",
+                "|---|---------|",
+            ]
+        )
+        for row in upgrades_seen:
+            lines.append(f"| {row.get('t_fmt', '-')} | `{row.get('name')}` |")
+        lines.append("")
+
     lines.extend(
         [
             "## Army curve (≈5s)",
             "",
-            "| t | own_army | enemy_combat | workers | idle_w | bases | minerals |",
-            "|---|----------|--------------|---------|--------|-------|----------|",
+            "| t | own_army | enemy_combat | workers | idle_w | bases | minerals | supply_used | supply_cap |",
+            "|---|----------|--------------|---------|--------|-------|----------|-------------|------------|",
         ]
     )
     for row in curve:
         lines.append(
             f"| {row['t_fmt']} | {row['own_army']} | {row['enemy_combat']} | "
             f"{row['own_workers']} | {row.get('idle_workers', '-')} | "
-            f"{row.get('own_bases', '-')} | {row.get('minerals', '-') } |"
+            f"{row.get('own_bases', '-')} | {row.get('minerals', '-') } | "
+            f"{row.get('supply_used', '-')} | {row.get('supply_cap', '-')} |"
         )
     lines.append("")
     out_md.write_text("\n".join(lines), encoding="utf-8")
@@ -2408,6 +2795,8 @@ async def _observe_replay(
     async with SC2Process(
         fullscreen=False, base_build=base_build, data_hash=data_version
     ) as server:
+        proc = getattr(getattr(server, "_process", None), "_process", None)
+        ai._sc2_pid = int(proc.pid) if proc is not None and getattr(proc, "pid", None) else None
         client = await _setup_replay(server, str(replay_path), False, observed_id)
         return await _play_replay(client, ai, realtime=False, player_id=player_id)
 
@@ -2435,6 +2824,10 @@ def analyze_replay_with_sc2(
 
     samples: List[Sample] = []
     curve: List[Dict[str, Any]] = []
+    composition_timeline: List[Dict[str, Any]] = []
+    last_composition_t: List[Optional[float]] = [None]
+    upgrade_timeline: List[Dict[str, Any]] = []
+    seen_upgrades: Set[str] = set()
     chat_events: List[ChatEvent] = []
     end_result: List[Optional[str]] = [None]
     enemy_main: List[Optional[Tuple[float, float]]] = [None]
@@ -2455,12 +2848,24 @@ def analyze_replay_with_sc2(
         async def on_enemy_unit_left_vision(self, unit_tag: int) -> None:
             return
 
+        def _ensure_replay_speed_8x(self) -> None:
+            if getattr(self, "_replay_speed_8x", False):
+                return
+            attempts = int(getattr(self, "_replay_speed_attempts", 0)) + 1
+            self._replay_speed_attempts = attempts
+            if apply_replay_playback_speed(getattr(self, "_sc2_pid", None)):
+                self._replay_speed_8x = True
+                print(f"  replay playback Faster x{REPLAY_PLAYBACK_SPEED}", flush=True)
+            elif attempts >= 12:
+                self._replay_speed_8x = True
+
         async def on_start(self) -> None:
             # Faster than frame-by-frame; samples still hit every ~16 loops.
             try:
                 self.client.game_step = SAMPLE_EVERY_LOOPS
             except Exception:
                 pass
+            self._ensure_replay_speed_8x()
             # Prefer enemy start furthest from us if available.
             own = getattr(self, "start_location", None)
             locs = list(getattr(self, "enemy_start_locations", None) or [])
@@ -2472,6 +2877,8 @@ def analyze_replay_with_sc2(
                 enemy_main[0] = (float(far.x), float(far.y))
 
         async def on_step(self, iteration: int) -> None:
+            if iteration < 12:
+                self._ensure_replay_speed_8x()
             loop = int(self.state.game_loop)
             # Always harvest chat (SC2 delivers messages since last observation).
             for ev in collect_state_chat(
@@ -2530,6 +2937,7 @@ def analyze_replay_with_sc2(
             unprod_w = sum(1 for w in workers if worker_is_unproductive(w))
             minerals = int(getattr(self, "minerals", 0) or 0)
             vespene = int(getattr(self, "vespene", 0) or 0)
+            supply_used, supply_cap = read_supply(self)
             upgrades = collect_upgrade_names(getattr(self, "state", None))
             burrowed_roaches = sum(
                 1
@@ -2656,6 +3064,8 @@ def analyze_replay_with_sc2(
                 dist_to_enemy_main=round(d_main, 1) if d_main is not None else None,
                 minerals=minerals,
                 vespene=vespene,
+                supply_used=supply_used,
+                supply_cap=supply_cap,
                 structures=struct_counts,
                 overlord_n=len(ols),
                 overlord_min_dist_enemy=round(ol_min, 1) if ol_min is not None else None,
@@ -2679,6 +3089,26 @@ def analyze_replay_with_sc2(
                 ),
             )
             samples.append(sample)
+            note_new_upgrades(
+                upgrade_timeline, seen_upgrades, upgrades, float(self.time)
+            )
+
+            if composition_snapshot_due(float(self.time), last_composition_t[0]):
+                census = own_units_for_composition(
+                    list(getattr(self, "units", []) or []),
+                    list(getattr(self, "structures", []) or []),
+                )
+                composition_timeline.append(
+                    composition_timeline_row(
+                        float(self.time),
+                        census,
+                        upgrades=upgrades,
+                        researching=collect_upgrades_in_progress(
+                            list(getattr(self, "structures", []) or [])
+                        ),
+                    )
+                )
+                last_composition_t[0] = float(self.time)
 
             if loop % CURVE_EVERY_LOOPS == 0 or iteration == 0:
                 curve.append(
@@ -2700,6 +3130,7 @@ def analyze_replay_with_sc2(
                         "extractors": len(extractors),
                         "minerals": minerals,
                         "vespene": vespene,
+                        **supply_curve_fields(sample),
                         "structures": dict(struct_counts),
                         "upgrades": list(upgrades),
                         "burrowed_roaches": burrowed_roaches,
@@ -2735,6 +3166,8 @@ def analyze_replay_with_sc2(
         out_md=out_md,
         chat_events=chat_events,
         teacher_player_id=player_id,
+        composition_timeline=composition_timeline,
+        upgrade_timeline=upgrade_timeline,
     )
 
 

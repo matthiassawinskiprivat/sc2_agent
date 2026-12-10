@@ -8,6 +8,15 @@ from typing import Dict, Optional
 from tools.analyze_teacher_replay import (
     Engagement,
     Sample,
+    collect_upgrades_in_progress,
+    composition_snapshot_due,
+    composition_timeline_row,
+    note_new_upgrades,
+    own_units_for_composition,
+    read_supply,
+    supply_curve_fields,
+    apply_replay_playback_speed,
+    replay_speed_increase_count,
     baneling_morph_stall_seconds,
     bank_skew_seconds,
     build_engagements,
@@ -31,6 +40,251 @@ from tools.analyze_teacher_replay import (
     unproductive_workers_seconds,
     worker_is_unproductive,
 )
+
+
+def test_replay_speed_increase_count_reaches_8x():
+    assert replay_speed_increase_count(1) == 0
+    assert replay_speed_increase_count(2) == 1
+    assert replay_speed_increase_count(4) == 2
+    assert replay_speed_increase_count(8) == 3
+
+
+def test_replay_speed_increase_count_rejects_unknown():
+    import pytest
+
+    with pytest.raises(ValueError):
+        replay_speed_increase_count(3)
+
+
+def test_apply_replay_playback_speed_without_process():
+    assert apply_replay_playback_speed(None) is False
+    assert apply_replay_playback_speed(0) is False
+
+
+def test_read_supply_prefers_observer_used_and_cap():
+    bot = SimpleNamespace(
+        supply_used=169,
+        supply_cap=176,
+        state=SimpleNamespace(common=SimpleNamespace(food_used=1, food_cap=2)),
+    )
+    assert read_supply(bot) == (169, 176)
+
+
+def test_read_supply_falls_back_to_player_common():
+    bot = SimpleNamespace(
+        state=SimpleNamespace(common=SimpleNamespace(food_used=169, food_cap=176)),
+    )
+    assert read_supply(bot) == (169, 176)
+
+
+def test_supply_curve_fields_store_used_and_cap():
+    sample = _sample(10.0, minerals=1550, vespene=822)
+    sample.supply_used = 169
+    sample.supply_cap = 176
+    assert supply_curve_fields(sample) == {"supply_used": 169, "supply_cap": 176}
+
+
+def test_report_stores_supply_used_and_cap(tmp_path):
+    from tools.analyze_teacher_replay import write_report
+
+    sample = _sample(10.0, minerals=1550, vespene=822)
+    sample.supply_used = 169
+    sample.supply_cap = 176
+    curve = [
+        {
+            "t": 10.0,
+            "t_fmt": "00:10",
+            "own_army": sample.own_army_n,
+            "enemy_combat": sample.enemy_combat_n,
+            "own_workers": sample.own_workers,
+            "idle_workers": sample.idle_workers,
+            "own_bases": sample.own_bases,
+            "minerals": sample.minerals,
+            "vespene": sample.vespene,
+            **supply_curve_fields(sample),
+        }
+    ]
+    out_json = tmp_path / "supply.json"
+    out_md = tmp_path / "supply.md"
+    report = write_report(
+        replay_path=tmp_path / "supply.SC2Replay",
+        result="Defeat",
+        samples=[sample],
+        engagements=[],
+        curve=curve,
+        out_json=out_json,
+        out_md=out_md,
+    )
+    assert report["peak_supply_used"] == 169
+    assert report["peak_supply_cap"] == 176
+    assert report["curve"][0]["supply_used"] == 169
+    assert report["curve"][0]["supply_cap"] == 176
+    text = out_md.read_text(encoding="utf-8")
+    assert "supply_used" in text
+    assert "supply_cap" in text
+    assert "| 169 | 176 |" in text
+
+
+def _unit(name: str, tag: int) -> SimpleNamespace:
+    return SimpleNamespace(type_id=SimpleNamespace(name=name), tag=tag)
+
+
+def test_composition_census_includes_workers_structures_larva_and_overlords():
+    units = [
+        _unit("DRONE", 1),
+        _unit("DRONE", 2),
+        _unit("LARVA", 3),
+        _unit("OVERLORD", 4),
+        _unit("OVERSEER", 5),
+        _unit("ZERGLING", 6),
+        _unit("HATCHERY", 7),
+    ]
+    structures = [_unit("HATCHERY", 7), _unit("SPAWNINGPOOL", 8)]
+    row = composition_timeline_row(30.0, own_units_for_composition(units, structures))
+    assert row["t"] == 30.0
+    assert row["t_fmt"] == "00:30"
+    assert row["units"]["DRONE"] == 2
+    assert row["units"]["LARVA"] == 1
+    assert row["units"]["OVERLORD"] == 1
+    assert row["units"]["OVERSEER"] == 1
+    assert row["units"]["ZERGLING"] == 1
+    assert row["units"]["HATCHERY"] == 1
+    assert row["units"]["SPAWNINGPOOL"] == 1
+
+
+def test_composition_snapshot_due_every_30_in_game_seconds():
+    assert composition_snapshot_due(0.0, None) is True
+    assert composition_snapshot_due(29.9, 0.0) is False
+    assert composition_snapshot_due(30.0, 0.0) is True
+    assert composition_snapshot_due(59.0, 30.0) is False
+    assert composition_snapshot_due(60.0, 30.0) is True
+
+
+def test_note_new_upgrades_records_every_upgrade_once():
+    timeline = []
+    seen = set()
+    note_new_upgrades(timeline, seen, ("ZERGLINGMOVEMENTSPEED", "OVERLORDSPEED"), 90.0)
+    note_new_upgrades(
+        timeline,
+        seen,
+        ("ZERGLINGMOVEMENTSPEED", "OVERLORDSPEED", "GLIALRECONSTITUTION"),
+        120.0,
+    )
+    assert [row["name"] for row in timeline] == [
+        "ZERGLINGMOVEMENTSPEED",
+        "OVERLORDSPEED",
+        "GLIALRECONSTITUTION",
+    ]
+    assert timeline[0]["t"] == 90.0
+    assert timeline[2]["t"] == 120.0
+    assert timeline[2]["t_fmt"] == "02:00"
+
+
+def test_collect_upgrades_in_progress_maps_research_orders():
+    from sc2.dicts.unit_research_abilities import RESEARCH_INFO
+    from sc2.ids.upgrade_id import UpgradeId
+
+    ability = None
+    for upgrades in RESEARCH_INFO.values():
+        info = upgrades.get(UpgradeId.ZERGLINGMOVEMENTSPEED)
+        if info:
+            ability = info["ability"]
+            break
+    assert ability is not None
+    structure = SimpleNamespace(
+        type_id=SimpleNamespace(name="SPAWNINGPOOL"),
+        orders=[
+            SimpleNamespace(
+                ability=SimpleNamespace(id=ability, exact_id=ability),
+                progress=0.42,
+            )
+        ],
+    )
+    found = collect_upgrades_in_progress([structure])
+    assert found == [
+        {
+            "name": "ZERGLINGMOVEMENTSPEED",
+            "progress": 0.42,
+            "structure": "SPAWNINGPOOL",
+        }
+    ]
+
+
+def test_composition_row_stores_all_upgrades():
+    row = composition_timeline_row(
+        30.0,
+        [_unit("DRONE", 1)],
+        upgrades=("OVERLORDSPEED", "ZERGLINGMOVEMENTSPEED"),
+        researching=[{"name": "GLIALRECONSTITUTION", "progress": 0.5, "structure": "ROACHWARREN"}],
+    )
+    assert row["upgrades"] == ["OVERLORDSPEED", "ZERGLINGMOVEMENTSPEED"]
+    assert row["researching"][0]["name"] == "GLIALRECONSTITUTION"
+
+
+def test_report_stores_upgrade_timeline(tmp_path):
+    from tools.analyze_teacher_replay import write_report
+
+    sample = _sample(0.0)
+    timeline = [
+        {"name": "ZERGLINGMOVEMENTSPEED", "t": 90.0, "t_fmt": "01:30"},
+        {"name": "GLIALRECONSTITUTION", "t": 240.0, "t_fmt": "04:00"},
+    ]
+    out_json = tmp_path / "upgrades.json"
+    out_md = tmp_path / "upgrades.md"
+    report = write_report(
+        replay_path=tmp_path / "upgrades.SC2Replay",
+        result="Defeat",
+        samples=[sample],
+        engagements=[],
+        curve=[],
+        out_json=out_json,
+        out_md=out_md,
+        upgrade_timeline=timeline,
+    )
+    assert report["all_upgrades"] == ["ZERGLINGMOVEMENTSPEED", "GLIALRECONSTITUTION"]
+    assert report["upgrade_timeline"][1]["t_fmt"] == "04:00"
+    text = out_md.read_text(encoding="utf-8")
+    assert "## Upgrades" in text
+    assert "GLIALRECONSTITUTION" in text
+
+
+def test_report_stores_composition_timeline(tmp_path):
+    from tools.analyze_teacher_replay import write_report
+
+    sample = _sample(0.0)
+    timeline = [
+        composition_timeline_row(
+            0.0,
+            [_unit("DRONE", 1), _unit("LARVA", 2), _unit("OVERLORD", 3), _unit("HATCHERY", 4)],
+        ),
+        composition_timeline_row(
+            30.0,
+            [_unit("DRONE", 1), _unit("OVERSEER", 5), _unit("SPAWNINGPOOL", 6)],
+        ),
+    ]
+    out_json = tmp_path / "composition.json"
+    out_md = tmp_path / "composition.md"
+    report = write_report(
+        replay_path=tmp_path / "composition.SC2Replay",
+        result="Defeat",
+        samples=[sample],
+        engagements=[],
+        curve=[],
+        out_json=out_json,
+        out_md=out_md,
+        composition_timeline=timeline,
+    )
+    stored = report["composition_timeline"]
+    assert stored[0]["units"]["DRONE"] == 1
+    assert stored[0]["units"]["LARVA"] == 1
+    assert stored[0]["units"]["OVERLORD"] == 1
+    assert stored[0]["units"]["HATCHERY"] == 1
+    assert stored[1]["t"] == 30.0
+    assert stored[1]["units"]["OVERSEER"] == 1
+    assert stored[1]["units"]["SPAWNINGPOOL"] == 1
+    text = out_md.read_text(encoding="utf-8")
+    assert "Composition (every 30 in-game seconds)" in text
+    assert "OVERSEER" in text
 
 
 def test_worker_type_name_not_army():
