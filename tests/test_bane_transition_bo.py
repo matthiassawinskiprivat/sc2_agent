@@ -49,6 +49,145 @@ def test_bane_phase_expand_before_nest():
     assert primary is not None and primary.id == "expand_natural"
 
 
+def test_bane_nest_minerals_reserved_against_drone_spend():
+    """Waiting nest keeps 100 minerals; a drone may train only above that."""
+    from src.teacher.economy_planner import (
+        can_afford_after_tech_reserve,
+        tech_mineral_reserve,
+    )
+
+    world = _world(
+        minerals=90,
+        vespene=60,
+        structure_counts={
+            "HATCHERY": 2,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+        },
+        townhall_count=2,
+    )
+    primary, _ = active_primary_lookahead(world, BANE_TRANSITION_PIPELINE)
+    assert primary is not None and primary.id == "nest"
+    assert tech_mineral_reserve(world, primary) == 100
+    assert not can_afford_after_tech_reserve(world, primary, 50)
+    world.minerals = 150
+    assert can_afford_after_tech_reserve(world, primary, 50)
+
+
+def test_bane_rebuilds_army_before_extra_drones():
+    """Before Hooks, a thin Ling/Baneling army beats filling more drones."""
+    from src.teacher.economy_planner import MacroPreference, plan_economy
+
+    world = _world(
+        minerals=200,
+        vespene=80,
+        larva=6,
+        unit_counts={"DRONE": 12, "QUEEN": 1, "ZERGLING": 4, "BANELING": 1},
+        structure_counts={
+            "HATCHERY": 2,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+            "BANELINGNEST": 1,
+            "LAIR": 1,
+        },
+        townhall_count=2,
+    )
+    intent = plan_economy(
+        world,
+        BANE_TRANSITION_PIPELINE,
+        under_threat=False,
+        army_tech_ready=True,
+        alternate_tick=0,
+    )
+    assert intent.macro_preference == MacroPreference.ARMY
+
+
+def test_bane_defense_spends_larva_instead_of_banking_lair():
+    """Under threat, Lair mineral reserve must not idle the army rebuild."""
+    from src.teacher.economy_planner import tech_mineral_reserve
+
+    world = _world(
+        minerals=175,
+        vespene=40,
+        structure_counts={
+            "HATCHERY": 2,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+            "BANELINGNEST": 1,
+        },
+        townhall_count=2,
+        under_threat=True,
+    )
+    primary, _ = active_primary_lookahead(world, BANE_TRANSITION_PIPELINE)
+    assert primary is not None and primary.id == "lair"
+    assert tech_mineral_reserve(world, primary) == 0
+    world.under_threat = False
+    assert tech_mineral_reserve(world, primary) == 150
+
+
+def test_bane_dump_keeps_nest_minerals():
+    """E7 larva dump must not spend the waiting Baneling Nest's minerals."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from sc2.ids.unit_typeid import UnitTypeId
+
+    from src.teacher.executor import TeacherExecutor
+
+    larva_eggs = []
+    for i in range(4):
+        egg = MagicMock()
+        egg.tag = 3000 + i
+        egg.train = MagicMock(return_value=("train", i))
+        larva_eggs.append(egg)
+
+    bot = SimpleNamespace(
+        minerals=90,
+        vespene=80,
+        supply_left=20,
+        supply_cap=36,
+        larva=larva_eggs,
+        workers=[],
+        structures=[],
+        units=[],
+        townhalls=MagicMock(exists=True),
+        state=SimpleNamespace(game_loop=5000, upgrades=set()),
+        do=MagicMock(),
+        already_pending=lambda *_a, **_k: 0,
+        can_afford=lambda *_a, **_k: True,
+        _teacher_strategy="bane_transition",
+    )
+    world = _world(
+        minerals=90,
+        vespene=80,
+        larva=4,
+        unit_counts={"DRONE": 12, "QUEEN": 1, "ZERGLING": 20},
+        structure_counts={
+            "HATCHERY": 2,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+        },
+        townhall_count=2,
+    )
+    ex = TeacherExecutor()
+
+    async def _run():
+        with patch(
+            "src.teacher.world_state.world_state_from_bot", return_value=world
+        ), patch(
+            "src.teacher.bo_phase.executor_blocks_tech_pre_expand",
+            return_value=False,
+        ), patch(
+            "src.teacher.bo_phase.executor_blocks_warren_pre_saturate",
+            return_value=False,
+        ):
+            await ex._maybe_dump_bank_into_army(bot, None)
+
+    asyncio.run(_run())
+    assert not any(egg.train.called for egg in larva_eggs)
+
+
 def test_bane_phase_nest_after_natural_started():
     world = _world(
         structure_counts={

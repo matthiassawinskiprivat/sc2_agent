@@ -431,6 +431,20 @@ def _preserve_urgent_yaml_macro(
     ):
         if _is_drone_queen_or_expand(new_macro):
             return new_macro
+        # First Lair waits on 100 gas. An unaffordable Lair must not occupy
+        # the macro while the second geyser is still missing, or gas stays
+        # short and the Lair never starts.
+        if (
+            gap_unit == "LAIR"
+            and (
+                int(world.vespene or 0) < 100
+                or int(world.minerals or 0) < 150
+            )
+            and new_macro is not None
+            and new_macro.command_type == CommandType.BUILD
+            and new_macro.unit_type_id == UnitTypeId.EXTRACTOR
+        ):
+            return new_macro
         return macro_cmd
     if kind in ("TRAIN", "MORPH") and gap_unit == "OVERSEER":
         return macro_cmd
@@ -551,6 +565,9 @@ def apply_economy_intent(
             )
         elif pref == MacroPreference.DRONE:
             # One queen per base before saturating drones (inject infrastructure).
+            # Keep a waiting tech's mineral reserve so nest / Lair starts sooner.
+            from src.teacher.economy_planner import can_afford_after_tech_reserve
+
             queens = int(world.ready("QUEEN") or 0)
             th = max(1, int(world.townhall_count or 0))
             if (
@@ -558,22 +575,41 @@ def apply_economy_intent(
                 and int(world.larva or 0) > 0
                 and int(world.minerals or 0) >= 150
                 and int(world.ready("SPAWNINGPOOL") or 0) >= 1
+                and can_afford_after_tech_reserve(world, primary, 150)
             ):
                 new_macro = Command(
                     command_type=CommandType.TRAIN,
                     unit_type_id=UnitTypeId.QUEEN,
                     count=1,
                 )
-            else:
+            elif can_afford_after_tech_reserve(world, primary, 50):
                 new_macro = Command(
                     command_type=CommandType.TRAIN,
                     unit_type_id=UnitTypeId.DRONE,
                     count=1,
                 )
+            else:
+                new_macro = None
         else:
             unit = UnitTypeId[str(pipe.army_unit).upper()]
             # Roach transition: never fall back to Zerglings — wait for gas.
-            if unit == UnitTypeId.ROACH and int(world.vespene or 0) < 25:
+            # L58: a home raid before Roaches exist trains emergency Lings.
+            from src.teacher.economy_planner import (
+                roach_defense_needs_emergency_lings,
+            )
+
+            if roach_defense_needs_emergency_lings(
+                world, str(getattr(pipe, "name", "") or "")
+            ):
+                from src.teacher.composition import compose_deficit
+
+                n_lings = int(compose_deficit(world, "ZERGLING"))
+                new_macro = Command(
+                    command_type=CommandType.TRAIN,
+                    unit_type_id=UnitTypeId.ZERGLING,
+                    count=max(2, n_lings),
+                )
+            elif unit == UnitTypeId.ROACH and int(world.vespene or 0) < 25:
                 if int(world.ready("DRONE") or 0) < int(intent.drone_cap or 0):
                     new_macro = Command(
                         command_type=CommandType.TRAIN,
@@ -653,9 +689,16 @@ def apply_economy_intent(
             )
         )
     )
+    # Dual-gas unlock must still start while drones are filling seats.
+    # Blocking it on DRONE left one geyser, gas near zero, and Lair unstarted
+    # while the mineral bank climbed.
+    drone_blocks_gas = (
+        pref == MacroPreference.DRONE and not dual_gas_unlock
+    )
     if (
         bool(intent.want_extractor)
-        and pref not in (MacroPreference.EXPAND_BANK, MacroPreference.DRONE)
+        and pref != MacroPreference.EXPAND_BANK
+        and not drone_blocks_gas
         and not block_extra_gas
         and total_ext < max_ext
         and int(world.minerals or 0) >= 75

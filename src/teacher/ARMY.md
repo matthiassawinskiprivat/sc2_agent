@@ -203,12 +203,15 @@ watch), and for Ling/Baneling attack waves: **hold outside sieged range**
 After `bane_transition` builds a ready Baneling Nest, the executor morphs
 Zerglings (`_maybe_morph_banelings`) **before** combat orders — but **L40**
 gates morph: **before Centrifugal Hooks**, morph only when `under_threat`
-(incoming raid / advancing army) so gas funds **Lair → Hooks**; after Hooks
-finishes, morph freely and spend banks on Lings/Banes. **L46**: morph
+(incoming raid / advancing army / bio already on our half) so gas funds
+**Lair → Hooks**; after Hooks finishes, morph freely and spend banks on
+Lings/Banes. **L46**: morph
 **home / near-Hatch** Lings only — never tip bodies already in the enemy
 base. **L39**: attack gate needs Hooks **and** ≥60 Ling+Baneling bodies.
 **L41**: until then tip-2 scout + rest at own natural front (refill tip when
-dead). **L42**: wave rebuild when Ling+Baneling bodies &lt; 10 unless superior.
+dead). Before Hooks, with a ready nest and fewer than 4 Banelings, defense
+holds the park against approaching bio and fights at once if that bio is
+already inside a base. **L42**: wave rebuild when Ling+Baneling bodies &lt; 10 unless superior.
 **L45**: attack-gate `engage_army` latches Baneling **all-in** (same path as
 Roach L20) so Banelings march with Lings — not wave-hold home. **L47**:
 Banelings hard-prefer Marine / Hellion / Hellbat / SCV over buildings.

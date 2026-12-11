@@ -125,6 +125,49 @@ def test_bank_skew_allows_second_extractor_during_roach_ball():
     assert _phase_max_extractors(sticky, ROACH_TRANSITION_PIPELINE) == 2
 
 
+def test_bank_skew_second_extractor_starts_while_drones_fill():
+    """G14: a mineral bank still opens the second geyser while drones train."""
+    from src.teacher.economy_planner import plan_economy
+    from src.teacher.milestones import ROACH_TRANSITION_PIPELINE
+
+    world = WorldState(
+        minerals=900,
+        vespene=12,
+        larva=4,
+        supply_left=10,
+        unit_counts={"DRONE": 21, "QUEEN": 2, "ROACH": 20},
+        structure_counts={
+            "HATCHERY": 2,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+            "ROACHWARREN": 1,
+        },
+        townhall_count=2,
+        expansion_slots=8,
+        game_loop=6000,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+    )
+    intent = plan_economy(world, ROACH_TRANSITION_PIPELINE)
+    assert intent.want_extractor is True
+
+    switcher = make_switcher("roach_transition")
+    kernel = TeacherKernel(switcher=switcher)
+    result = kernel.step(world)
+    assert result.macro is not None
+    assert result.macro.command_type == CommandType.BUILD
+    assert result.macro.unit_type_id.name == "EXTRACTOR"
+
+    world.vespene = 100
+    world.minerals = 900
+    world.supply_left = 20
+    world.structure_counts = dict(world.structure_counts)
+    world.structure_counts["EXTRACTOR"] = 2
+    ready = kernel.step(world)
+    assert ready.macro is not None
+    assert ready.macro.unit_type_id.name == "LAIR"
+
+
 def test_mineral_bank_latch_is_general_but_phase_blocks_pre_warren():
     """Minerals > 500 latches dual gas, but PRE_EXPAND/SATURATE stay on one geyser."""
     from src.teacher.economy_planner import (

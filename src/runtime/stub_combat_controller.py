@@ -2545,6 +2545,47 @@ def shadow_point_for_army(
     return Point2((cen.x + vec.x * scale, cen.y + vec.y * scale))
 
 
+def enemy_combat_on_our_half(
+    combatants: Sequence[Any],
+    *,
+    own_start: Optional[Point2],
+    enemy_start: Optional[Point2],
+    min_count: int = _EXPO_ATTACK_COMMIT_MIN,
+) -> bool:
+    """True when enough enemy combat is already closer to us than to them.
+
+    Used to start emergency Baneling morph while bio is approaching, before
+    it reaches the closer half-map commit line.
+    """
+    if own_start is None or enemy_start is None:
+        return False
+    approaching = 0
+    for enemy in combatants:
+        pos = getattr(enemy, "position", None)
+        if pos is None:
+            continue
+        try:
+            if float(pos.distance_to(own_start)) < float(pos.distance_to(enemy_start)):
+                approaching += 1
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return approaching >= int(min_count)
+
+
+def bane_defense_should_hold(
+    *,
+    hold_for_banelings: bool,
+    threats: Sequence[Any],
+    base_threats: Sequence[Any],
+) -> bool:
+    """Hold the defend park until Banelings exist, unless bio is already in base."""
+    if not hold_for_banelings:
+        return False
+    if not threats:
+        return False
+    return not bool(base_threats)
+
+
 def enemy_attack_commit(
     combatants: Sequence[Any],
     *,
@@ -4075,6 +4116,8 @@ class StubCombatController:
     def __init__(self) -> None:
         # Units currently healing on creep (hysteresis between retreat/rejoin).
         self._retreating_tags: Set[int] = set()
+        # Set by Teacher before combat: hold bane defense until Banelings exist.
+        self.bane_hold_for_banelings: bool = False
         # Per-role disengage latches (anchors vs fragile melee).
         self._anchor_disengaging: bool = False
         self._anchor_advantage_streak: int = 0
@@ -6344,6 +6387,32 @@ class StubCombatController:
                     threats = list(threats) + [
                         e for e in extra if id(e) not in seen
                     ]
+            main_threats = bases_under_attack(bot, threats)
+            main_pos = getattr(bot, "start_location", None)
+            if isinstance(main_pos, Point2):
+                # A natural raid does not release the hold. Fight early only
+                # when bio is already inside the main.
+                main_threats = enemies_threatening_bases(
+                    threats, [main_pos], radius=_BASE_DEFEND_RADIUS
+                )
+            if bane_defense_should_hold(
+                hold_for_banelings=bool(
+                    getattr(self, "bane_hold_for_banelings", False)
+                ),
+                threats=threats,
+                base_threats=main_threats,
+            ):
+                # Bio is approaching, Banelings are still morphing. Stay on the
+                # defend point instead of charging Marines / Marauders with
+                # Lings alone. Fight immediately once the bio enters a base.
+                self._retreating_tags.clear()
+                self._reset_commit_latches()
+                self._clear_wave_hold()
+                self._focus_tag = None
+                self._harass_tag = None
+                for unit in army:
+                    do(unit.move(target))
+                return
             if not threats:
                 # Nothing in the bubble — hold the defend point.
                 self._retreating_tags.clear()

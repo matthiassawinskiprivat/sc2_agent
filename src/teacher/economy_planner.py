@@ -413,6 +413,7 @@ def plan_economy(
         under_threat=bool(under_threat),
         army_tech_ready=bool(army_tech_ready),
         alternate_tick=int(alternate_tick),
+        strategy_name=str(pipeline.name or ""),
     )
 
     # Final phase clamp: gas=0 / no warren before natural + mineral saturate.
@@ -502,7 +503,72 @@ def tech_mineral_reserve(world: WorldState, primary: Optional[Milestone]) -> int
     st = milestone_status(world, primary)
     if st not in (MilestoneStatus.WAITING, MilestoneStatus.AFFORDABLE):
         return 0
+    # While defending, keep banking only the Baneling Nest. Lair / Hooks
+    # reserves otherwise leave larva idle and the army cannot rebuild.
+    if bool(getattr(world, "under_threat", False)):
+        if str(primary.unit or "").upper() != "BANELINGNEST":
+            return 0
     return max(0, int(primary.cost_minerals or 0))
+
+
+def can_afford_after_tech_reserve(
+    world: WorldState, primary: Optional[Milestone], cost: int
+) -> bool:
+    """True when spending ``cost`` still leaves a waiting tech's mineral reserve."""
+    reserve = tech_mineral_reserve(world, primary)
+    if reserve <= 0:
+        return True
+    return int(world.minerals or 0) >= int(reserve) + int(cost)
+
+
+# L58: home raid on a Roach strategy before a fighting ball exists.
+_ROACH_DEFENSE_STRATEGIES = frozenset(
+    {"roach_transition", "roach_contain", "roach_timing"}
+)
+_EMERGENCY_LING_FLOOR = 8
+_EMERGENCY_ROACH_FLOOR = 4
+
+
+def _combat_bodies(world: WorldState, unit_name: str) -> int:
+    name = str(unit_name or "").upper()
+    return (
+        int(world.ready(name) or 0)
+        + int(world.pending(name) or 0)
+        + int(world.game_pending(name) or 0)
+    )
+
+
+def roach_defense_needs_emergency_lings(
+    world: WorldState, strategy_name: str = ""
+) -> bool:
+    """
+    L58: train Zerglings for a home raid when Roaches cannot be made yet.
+
+    After the ling opening switches into a Roach strategy, larva normally
+    waits for Roaches. A raid that arrives before the warren can produce
+    leaves no fighting army, so drones all-in and the mineral line dies.
+    Prefer Roaches whenever the warren is ready and one Roach is affordable.
+    """
+    if str(strategy_name or "") not in _ROACH_DEFENSE_STRATEGIES:
+        return False
+    if not bool(getattr(world, "under_threat", False)):
+        return False
+    if int(world.ready("SPAWNINGPOOL") or 0) < 1:
+        return False
+    if _combat_bodies(world, "ROACH") >= int(_EMERGENCY_ROACH_FLOOR):
+        return False
+    if _combat_bodies(world, "ZERGLING") >= int(_EMERGENCY_LING_FLOOR):
+        return False
+    warren_ready = int(world.ready("ROACHWARREN") or 0) >= 1
+    if (
+        warren_ready
+        and int(world.minerals or 0) >= 75
+        and int(world.vespene or 0) >= 25
+    ):
+        return False
+    if int(world.larva or 0) <= 0:
+        return False
+    return int(world.minerals or 0) >= 50
 
 
 def minerals_for_army_spend(
@@ -765,6 +831,7 @@ def _pick_macro(
     under_threat: bool,
     army_tech_ready: bool,
     alternate_tick: int,
+    strategy_name: str = "",
 ) -> MacroPreference:
     # Defense scramble: enemy attack commit / home raid → army only.
     # E4 depleted-field expand still wins — sitting on a dead line while
@@ -867,6 +934,23 @@ def _pick_macro(
                     "EXPAND",
                 ):
                     return MacroPreference.LOOKAHEAD_BUILD
+
+    # Bane before Hooks: rebuild Ling/Baneling bodies before more drones once
+    # the mineral line is above the critical recovery floor. Affordable Lair
+    # / Hooks still take the macro slot first.
+    from src.teacher.milestones import uses_bane_transition_bo
+
+    if (
+        uses_bane_transition_bo(
+            str(strategy_name or getattr(world, "strategy_name", "") or "")
+        )
+        and not world.has_upgrade("CENTRIFICALHOOKS")
+        and int(army) < 16
+        and int(drones) >= 10
+        and army_tech_ready
+        and int(getattr(world, "larva", 0) or 0) > 0
+    ):
+        return MacroPreference.ARMY
 
     # Eco vs defense interleave (COMPOSE army is floor/cap driven, not PRIMARY).
     if army < army_floor and army_tech_ready:

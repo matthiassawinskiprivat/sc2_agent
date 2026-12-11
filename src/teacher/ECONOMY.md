@@ -203,6 +203,11 @@ on rush eco). Expand/saturate force **gas=0**.
 `roach_contain`: planned **3rd** only after warren + 20 Roaches + Lair /
 `ARMY_TECH`; mass toward **60** Roaches (attack gate **40** / supply-block — combat L20).
 
+**Home raid before Roaches (L58):** after the switch, larva waits for Roaches.
+If a raid hits while fewer than 4 Roaches and fewer than 8 Lings exist, and a
+Roach cannot be trained yet, spend larva on emergency Zerglings. Prefer Roaches
+once the warren is ready and one Roach is affordable.
+
 ### Phase lock ([`bo_phase.py`](bo_phase.py))
 
 | Phase | Gas | Allowed tech |
@@ -242,12 +247,12 @@ do **not** reuse Roach G7–G15.
 |------|----------|
 | Gas trio | Open 1 extractor, add **3 drones for gas**. Keep the trio — never pause gas to chase a drone count. |
 | Natural **first** | Expand (bank 300) **before** Baneling Nest — nest/Lair wait until 2-base is started (Magannatha: nest-first floated the Hatch). |
-| Nest | Build Baneling Nest (100/50) once the natural is started. |
+| Nest | Build Baneling Nest (100/50) once the natural is started. While the nest is waiting, keep its mineral cost reserved against drones, Queens, and larva army dumps so spending cannot delay the nest until after the first bio push. |
 | Lair / Hooks | Morph **Lair as soon as nest ready + 100 gas** — parallel with Lings / drone cap. Research **Centrifugal Hooks**; leave gas for this (**L40**). |
 | Drone cap | ~**20** through Lair/Hooks (2-base minerals + 1 gas); **+3** when second gas opens after Hooks. No further eco drones — Queens / injects / Overlords still get fed. |
 | Second gas | **After Hooks** only; fill both trios. |
 | Macro Hatch | Extra Hatch after Hooks is **larva only** — not an eco expand. |
-| Army | Keep making **Lings** the whole time; Banelings freely only after Hooks (emergency morph under threat before). Attack / retreat: combat **L39 / L41 / L42**. |
+| Army | Keep making **Lings** the whole time; Banelings freely only after Hooks (emergency morph under threat before). Before Hooks, once at least 10 drones remain, rebuild Ling/Baneling bodies up to 16 before filling more drones. Attack / retreat: combat **L39 / L41 / L42**. |
 
 Gas occupancy rows: [`GAS_SCENARIOS.md`](GAS_SCENARIOS.md) **G16–G18**.
 

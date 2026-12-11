@@ -259,10 +259,15 @@ class TeacherBot(BotAI):
             starts = getattr(self, "enemy_start_locations", None) or []
             if starts:
                 enemy = starts[0]
+            from src.runtime.stub_combat_controller import enemy_combat_on_our_half
+
             advancing = enemy_attack_commit(
+                combatants, own_start=own, enemy_start=enemy
+            ) or enemy_combat_on_our_half(
                 combatants, own_start=own, enemy_start=enemy
             )
             self.kernel.under_threat = bool(threats) or bool(advancing)
+            self._sync_bane_hold_for_banelings()
         except Exception:
             self.kernel.under_threat = False
         world.under_threat = bool(self.kernel.under_threat)
@@ -349,6 +354,49 @@ class TeacherBot(BotAI):
                 f"[{result.strategy}] macro={result.macro_gap.kind} "
                 f"{result.macro_gap.unit} ({result.macro_gap.reason})"
             )
+
+
+    def _sync_bane_hold_for_banelings(self) -> None:
+        """Hold bane defense until a few Banelings exist, once the nest is ready."""
+        hold = False
+        try:
+            active = str(
+                getattr(getattr(self.kernel, "switcher", None), "active_name", "")
+                or ""
+            )
+            if active == "bane_transition":
+                upgrades = getattr(getattr(self, "state", None), "upgrades", set()) or set()
+                hooks = False
+                for item in upgrades:
+                    name = str(getattr(item, "name", item) or "").upper()
+                    if name in ("CENTRIFICALHOOKS", "CENTRIFUGALHOOKS"):
+                        hooks = True
+                        break
+                nest_ready = False
+                for structure in list(getattr(self, "structures", []) or []):
+                    name = str(
+                        getattr(getattr(structure, "type_id", None), "name", "")
+                        or ""
+                    ).upper()
+                    if name == "BANELINGNEST" and bool(
+                        getattr(structure, "is_ready", True)
+                    ):
+                        nest_ready = True
+                        break
+                banes = 0
+                for unit in list(getattr(self, "units", []) or []):
+                    name = str(
+                        getattr(getattr(unit, "type_id", None), "name", "") or ""
+                    ).upper()
+                    if name == "BANELING":
+                        banes += 1
+                hold = (not hooks) and nest_ready and banes < 4
+        except Exception:
+            hold = False
+        try:
+            self.executor.combat.bane_hold_for_banelings = bool(hold)
+        except Exception:
+            pass
 
 
 def _race_name(race: object) -> str:

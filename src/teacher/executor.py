@@ -502,12 +502,32 @@ class TeacherExecutor:
             return
         if not can_spend_larva_on_army(world):
             return
+        from src.teacher.economy_planner import (
+            roach_defense_needs_emergency_lings,
+        )
+
+        if roach_defense_needs_emergency_lings(world, strategy):
+            unit_name = "ZERGLING"
+            unit_type = UnitTypeId.ZERGLING
         if not unit_producible(world, unit_name):
             return
 
         from src.teacher.composition import compose_deficit
+        from src.teacher.economy_planner import (
+            active_primary_lookahead,
+            minerals_for_army_spend,
+        )
 
         n = int(compose_deficit(world, unit_name))
+        if pipe is not None:
+            primary, _ = active_primary_lookahead(world, pipe)
+            spendable = int(minerals_for_army_spend(world, primary))
+            if unit_name == "ZERGLING":
+                n = min(n, max(0, (spendable // 50) * 2))
+            elif unit_name == "ROACH":
+                n = min(n, max(0, spendable // 75))
+            elif unit_name == "HYDRALISK":
+                n = min(n, max(0, spendable // 100))
         if n <= 0:
             return
         await self._train(bot, unit_type, count=n)
