@@ -1,0 +1,46 @@
+{
+  "maps": [
+    {
+      "file_stem": "IncorporealAIE_v4",
+      "map_name": "Incorporeal AIE",
+      "content_hash": "2c0e7fefa85915f7ad3fed7fcea5afb68c21ad65e23093991bdb2a313c623891",
+      "schema_version": 1
+    },
+    {
+      "file_stem": "LeyLinesAIE_v3",
+      "map_name": "Ley Lines AIE",
+      "content_hash": "39837408211c2b6695fe6a8321aa38a9b93dcb962ed4f5f9d483524b87d4532a",
+      "schema_version": 1
+    },
+    {
+      "file_stem": "MagannathaAIE",
+      "map_name": "Magannatha AIE",
+      "content_hash": "de8e150d6a6a4365c35358ee9c36c2ddc19d47e0732bce4025e650df2d1a7ae8",
+      "schema_version": 1
+    },
+    {
+      "file_stem": "PersephoneAIE_v4",
+      "map_name": "Persephone AIE",
+      "content_hash": "47f11086f707ab7203d201aa71c8b59037e3f2c1116476f62ce7f53d54926c9d",
+      "schema_version": 1
+    },
+    {
+      "file_stem": "PylonAIE_v4",
+      "map_name": "Pylon AIE",
+      "content_hash": "9ba3dd682578107b07cb9f02127f99944e01a9c017836e1518c16b260bc4a812",
+      "schema_version": 1
+    },
+    {
+      "file_stem": "TorchesAIE_v4",
+      "map_name": "Torches AIE",
+      "content_hash": "2c807ab5b500b0f487d25023f118b65d9745d5c196db6857cf521b56ba92c513",
+      "schema_version": 1
+    },
+    {
+      "file_stem": "UltraloveAIE",
+      "map_name": "Ultralove AIE",
+      "content_hash": "b8988c2db8bdc4da804d043019f5d187b9f7a7b506a93d5a6ad5791dfc18b6c0",
+      "schema_version": 1
+    }
+  ]
+}

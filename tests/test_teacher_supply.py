@@ -166,6 +166,90 @@ def test_overlords_clamp_to_cap_headroom():
     assert overlords_to_build(world, min_left=4) == 1
 
 
+def _supply_blocked_contain_world(**overrides) -> WorldState:
+    """Post-Glial contain state matching the Magannatha supply block."""
+    base = dict(
+        minerals=1195,
+        vespene=664,
+        larva=28,
+        supply_used=169,
+        supply_cap=170,
+        supply_left=1,
+        unit_counts={"DRONE": 73, "ROACH": 35, "QUEEN": 3, "OVERLORD": 18},
+        structure_counts={
+            "HATCHERY": 2,
+            "LAIR": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 6,
+            "ROACHWARREN": 1,
+        },
+        pending_counts={"HATCHERY": 1},
+        game_pending_counts={"HATCHERY": 1},
+        townhall_count=3,
+        upgrades={"GLIALRECONSTITUTION", "OVERLORDSPEED", "ZERGLINGMOVEMENTSPEED"},
+        pending_upgrades=set(),
+        mineral_bank_gas_latched=True,
+        expansion_slots=8,
+        game_loop=8400,
+        own_start=(10.0, 10.0),
+        enemy_start=(100.0, 100.0),
+    )
+    base.update(overrides)
+    return WorldState(**base)
+
+
+def test_needed_overlords_keep_macro_over_extra_extractor():
+    """Supply-blocked bank: needed Overlords beat the extra-extractor override.
+
+    Magannatha contain sat at 169/170 while Burrow was affordable. Extra gas
+    replaced both the Overlord train and research, the extractor never started,
+    and minerals climbed past 1500 until a Hatch finished.
+    """
+    from src.teacher.kernel import TeacherKernel
+    from src.teacher.strategy import make_switcher
+
+    world = _supply_blocked_contain_world()
+    kernel = TeacherKernel(switcher=make_switcher("roach_contain"))
+    result = kernel.step(world)
+    assert result.macro_gap is not None
+    assert result.macro_gap.kind == "SUPPLY"
+    assert result.macro is not None
+    assert result.macro.command_type.name == "TRAIN"
+    assert result.macro.unit_type_id == UnitTypeId.OVERLORD
+    assert int(result.macro.count or 0) >= 1
+
+
+def test_extra_extractor_still_builds_when_supply_is_comfortable():
+    """G14: with supply left for the next dump, the bank extractor still wins."""
+    from src.teacher.kernel import TeacherKernel
+    from src.teacher.strategy import make_switcher
+
+    world = _supply_blocked_contain_world(
+        minerals=1500,
+        vespene=200,
+        larva=4,
+        supply_used=120,
+        supply_cap=160,
+        supply_left=40,
+        unit_counts={"DRONE": 40, "QUEEN": 2, "ROACH": 25},
+        structure_counts={
+            "HATCHERY": 2,
+            "LAIR": 1,
+            "SPAWNINGPOOL": 1,
+            "EXTRACTOR": 1,
+            "ROACHWARREN": 1,
+        },
+        pending_counts={},
+        game_pending_counts={},
+        townhall_count=2,
+    )
+    kernel = TeacherKernel(switcher=make_switcher("roach_contain"))
+    result = kernel.step(world)
+    assert result.macro is not None
+    assert result.macro.command_type.name == "BUILD"
+    assert result.macro.unit_type_id.name == "EXTRACTOR"
+
+
 def test_have_overlord_gap_stops_at_supply_cap():
     """Fixed HAVE Overlord goals must not keep training past the 200 cap."""
     world = WorldState(

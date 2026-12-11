@@ -6,6 +6,8 @@ REM Usage:
 REM   analyze_teacher_replay.bat
 REM   analyze_teacher_replay.bat replays\teacher_matrix
 REM   analyze_teacher_replay.bat replays\teacher_matrix\ling_rush__Hard__Protoss__Timing__AbyssalReefAIE__r01.SC2Replay
+REM   After a heavy army loss, re-run with --combat --from-report <previous.json>
+REM   See tools\TEACHER_REPLAY_ANALYZER.md
 
 cd /d "%~dp0"
 

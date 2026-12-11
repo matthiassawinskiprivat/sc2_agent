@@ -30,7 +30,8 @@ enemy army.
    expansions, then restart the cycle. With a large army, split into
    **2–3 search wings** on different pads so cleanup is faster. Never sit
    forever on one empty expo, and never sweep empty pads while a structure
-   is already in vision.
+   is already in vision. A revealed **lifted / flying** structure still counts
+   as known (L57): Queens / AA chase it once no grounded building remains.
 3. **Expo detachments + ling scout phases.**
    - **Contain scout** (`DEFEND` at enemy natural): **2** Zerglings for vision;
      remainder on **natural front** when 2-base / **main ramp** on 1-base
@@ -48,7 +49,8 @@ enemy army.
         (and latch / natural TH) — not unique type names.
      2. **1-base, no Zealot/Adept/Roach ball yet:** pool **≥6** Lings (more if
         enemy combat is visible — L32), **form up in front of the enemy
-        base**, then dive the main for workers (`force_forward`,
+        base** (a clustered pack already at that front still opens if the
+        straight-line pad is across a cliff), then dive the main for workers (`force_forward`,
         `engage_army=False`) to **distract mining**. Do **not** send
         hatchlings across the map 1–2 at a time. **Banelings dive with the
         pack**. Abort when Zealot/Adept are already on the pack (preserve

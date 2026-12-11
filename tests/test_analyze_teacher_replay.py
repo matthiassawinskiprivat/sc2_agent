@@ -11,6 +11,28 @@ from tools.analyze_teacher_replay import (
     collect_upgrades_in_progress,
     composition_snapshot_due,
     composition_timeline_row,
+    position_snapshot,
+    unit_position_row,
+    collect_map_landmarks,
+    note_enemy_buildings_seen,
+    parse_replay_time,
+    parse_combat_window,
+    parse_economy_window,
+    time_in_combat_windows,
+    time_in_economy_windows,
+    new_economy_state,
+    economy_snapshot,
+    economy_markdown_lines,
+    finalize_economy_stuck,
+    worker_carry_info,
+    engagement_is_heavy_loss,
+    heavy_loss_windows,
+    combat_windows_from_report,
+    combat_unit_row,
+    combat_frame,
+    combat_effect_row,
+    note_enemy_upgrade_detections,
+    note_combat_disappearances,
     note_new_upgrades,
     own_units_for_composition,
     read_supply,
@@ -864,3 +886,736 @@ def test_unit_orders_are_move_only():
     assert unit_orders_are_move_only(move) is True
     assert unit_orders_are_move_only(attack) is False
     assert unit_orders_are_move_only(idle) is False
+
+
+def test_unit_position_row_records_move_target():
+    unit = SimpleNamespace(
+        tag=7,
+        type_id=SimpleNamespace(name="ZERGLING"),
+        position=SimpleNamespace(x=96.24, y=158.01),
+        orders=[
+            SimpleNamespace(
+                ability=SimpleNamespace(name="MOVE"),
+                target=SimpleNamespace(x=124.0, y=160.0),
+            )
+        ],
+    )
+    row = unit_position_row(unit)
+    assert row is not None
+    assert row["type"] == "ZERGLING"
+    assert row["x"] == 96.2
+    assert row["y"] == 158.0
+    assert row["orders"] == [{"ability": "MOVE", "target": [124.0, 160.0]}]
+
+
+def test_position_snapshot_keeps_army_and_enemy_structures():
+    ling = SimpleNamespace(
+        tag=7,
+        type_id=SimpleNamespace(name="ZERGLING"),
+        position=SimpleNamespace(x=96.0, y=158.0),
+        orders=[],
+    )
+    drone = SimpleNamespace(
+        tag=8,
+        type_id=SimpleNamespace(name="DRONE"),
+        position=SimpleNamespace(x=120.0, y=40.0),
+        orders=[],
+    )
+    hall = SimpleNamespace(
+        tag=9,
+        type_id=SimpleNamespace(name="COMMANDCENTER"),
+        position=SimpleNamespace(x=124.0, y=160.0),
+        orders=[],
+    )
+    marine = SimpleNamespace(
+        tag=10,
+        type_id=SimpleNamespace(name="MARINE"),
+        position=SimpleNamespace(x=120.0, y=154.0),
+        orders=[],
+    )
+    snap = position_snapshot(
+        112.0,
+        own_units=[ling, drone],
+        enemy_units=[marine],
+        enemy_structures=[hall],
+        enemy_main=(124.0, 160.0),
+        own_start=(124.0, 48.0),
+    )
+    assert snap["t_fmt"] == "01:52"
+    assert [u["type"] for u in snap["own_army"]] == ["ZERGLING"]
+    assert snap["enemy_units"][0]["type"] == "MARINE"
+    assert snap["enemy_units"][0]["x"] == 120.0
+    assert snap["enemy_structures"][0]["type"] == "COMMANDCENTER"
+    assert snap["enemy_main"] == [124.0, 160.0]
+
+
+def test_collect_map_landmarks_records_starts_ramps_and_expansions():
+    ramp_enemy = SimpleNamespace(
+        top_center=SimpleNamespace(x=118.0, y=150.0),
+        bottom_center=SimpleNamespace(x=112.0, y=144.0),
+    )
+    ramp_own = SimpleNamespace(
+        top_center=SimpleNamespace(x=120.0, y=56.0),
+        bottom_center=SimpleNamespace(x=116.0, y=62.0),
+    )
+    bot = SimpleNamespace(
+        start_location=SimpleNamespace(x=124.0, y=48.0),
+        enemy_start_locations=[SimpleNamespace(x=124.0, y=160.0)],
+        _expansion_positions_list=[
+            SimpleNamespace(x=96.0, y=158.0),
+            SimpleNamespace(x=124.0, y=160.0),
+            SimpleNamespace(x=124.0, y=48.0),
+        ],
+        game_info=SimpleNamespace(map_ramps=[ramp_enemy, ramp_own]),
+    )
+    marks = collect_map_landmarks(bot, enemy_main=(124.0, 160.0))
+    assert marks["own_start"] == [124.0, 48.0]
+    assert marks["enemy_starts"] == [[124.0, 160.0]]
+    assert marks["enemy_main"] == [124.0, 160.0]
+    assert [96.0, 158.0] in marks["expansions"]
+    assert marks["enemy_main_ramp"]["top"] == [118.0, 150.0]
+    assert marks["own_main_ramp"]["top"] == [120.0, 56.0]
+
+
+def test_note_enemy_buildings_seen_keeps_last_position():
+    seen = {}
+    note_enemy_buildings_seen(
+        seen,
+        [{"tag": 9, "type": "COMMANDCENTER", "x": 124.0, "y": 160.0, "orders": []}],
+        "01:52",
+    )
+    note_enemy_buildings_seen(
+        seen,
+        [{"tag": 9, "type": "ORBITALCOMMAND", "x": 124.0, "y": 160.0, "orders": []}],
+        "03:10",
+    )
+    assert seen[9]["type"] == "ORBITALCOMMAND"
+    assert seen[9]["first_seen"] == "01:52"
+    assert seen[9]["last_seen"] == "03:10"
+
+
+def test_detailed_report_writes_position_timeline(tmp_path):
+    from tools.analyze_teacher_replay import write_report
+
+    sample = Sample(
+        t=112.0,
+        loop=2500,
+        own_army_n=6,
+        enemy_combat_n=0,
+        own_workers=12,
+        own_bases=1,
+        idle_workers=0,
+        own_comp={"ZERGLING": 6},
+        enemy_comp={},
+        own_hp=210.0,
+        enemy_hp=0.0,
+        contact=False,
+        local_own=0,
+        local_enemy=0,
+        near_structure_own=0,
+        own_cx=96.0,
+        own_cy=158.0,
+        enemy_cx=None,
+        enemy_cy=None,
+        dist_to_enemy_main=28.0,
+    )
+    positions = [
+        {
+            "t": 112.0,
+            "t_fmt": "01:52",
+            "enemy_main": [124.0, 160.0],
+            "own_army": [
+                {"type": "ZERGLING", "x": 96.0, "y": 158.0, "orders": []},
+                {"type": "ZERGLING", "x": 97.0, "y": 158.0, "orders": []},
+            ],
+        }
+    ]
+    out_json = tmp_path / "pos.json"
+    out_md = tmp_path / "pos.md"
+    report = write_report(
+        replay_path=tmp_path / "pos.SC2Replay",
+        result="Defeat",
+        samples=[sample],
+        engagements=[],
+        curve=[],
+        out_json=out_json,
+        out_md=out_md,
+        position_timeline=positions,
+        map_landmarks={
+            "own_start": [124.0, 48.0],
+            "enemy_starts": [[124.0, 160.0]],
+            "enemy_main": [124.0, 160.0],
+            "own_main_ramp": {"top": [120.0, 56.0], "bottom": [116.0, 62.0]},
+            "enemy_main_ramp": {"top": [118.0, 150.0], "bottom": [112.0, 144.0]},
+            "expansions": [[96.0, 158.0], [124.0, 160.0]],
+            "ramps": [],
+        },
+        enemy_buildings_seen=[
+            {
+                "type": "COMMANDCENTER",
+                "x": 124.0,
+                "y": 160.0,
+                "first_seen": "01:52",
+                "last_seen": "03:10",
+            }
+        ],
+    )
+    assert report["position_timeline"][0]["own_army"][0]["x"] == 96.0
+    assert report["map_landmarks"]["enemy_main_ramp"]["top"] == [118.0, 150.0]
+    text = out_md.read_text(encoding="utf-8")
+    assert "Unit positions (detailed)" in text
+    assert "96.5,158.0" in text
+    assert "Map landmarks" in text
+    assert "Enemy buildings seen" in text
+    assert "COMMANDCENTER" in text
+
+
+def test_parse_combat_windows_accept_seconds_and_clock():
+    assert parse_replay_time("125.5") == 125.5
+    assert parse_replay_time("02:05") == 125.0
+    assert parse_combat_window("02:05-02:40") == (125.0, 160.0)
+    assert parse_combat_window("10-20") == (10.0, 20.0)
+    assert time_in_combat_windows(130.0, [(125.0, 160.0)]) is True
+    assert time_in_combat_windows(200.0, [(125.0, 160.0)]) is False
+
+
+def test_heavy_loss_windows_select_large_army_losses():
+    heavy = Engagement(
+        start_t=125.0,
+        end_t=160.0,
+        start_loop=1,
+        end_loop=2,
+        own_n_start=20,
+        own_n_peak=20,
+        own_n_end=6,
+        enemy_n_start=8,
+        enemy_n_peak=8,
+        own_comp_start={"ZERGLING": 20},
+        enemy_comp_start={"MARINE": 8},
+        own_comp_peak={"ZERGLING": 20},
+        enemy_comp_peak={"MARINE": 8},
+        own_hp_lost=420.0,
+        enemy_hp_lost=40.0,
+        underdog_frac=0.0,
+        siege_while_army_frac=0.0,
+        samples=10,
+    )
+    light = Engagement(
+        start_t=300.0,
+        end_t=310.0,
+        start_loop=3,
+        end_loop=4,
+        own_n_start=12,
+        own_n_peak=12,
+        own_n_end=11,
+        enemy_n_start=2,
+        enemy_n_peak=2,
+        own_comp_start={"ZERGLING": 12},
+        enemy_comp_start={"MARINE": 2},
+        own_comp_peak={"ZERGLING": 12},
+        enemy_comp_peak={"MARINE": 2},
+        own_hp_lost=35.0,
+        enemy_hp_lost=70.0,
+        underdog_frac=0.0,
+        siege_while_army_frac=0.0,
+        samples=4,
+    )
+    assert engagement_is_heavy_loss(heavy) is True
+    assert engagement_is_heavy_loss(light) is False
+    windows = heavy_loss_windows([heavy, light])
+    assert len(windows) == 1
+    assert windows[0]["engagement"] == 1
+    assert windows[0]["start_t"] == 123.0
+    assert windows[0]["end_t"] == 162.0
+    chosen = combat_windows_from_report(
+        {
+            "engagements": [
+                {
+                    "start_t": 125.0,
+                    "end_t": 160.0,
+                    "own_hp_lost": 420.0,
+                    "own_n_start": 20,
+                    "own_n_end": 6,
+                }
+            ]
+        },
+        engagement_indices=[1],
+    )
+    assert chosen == [(123.0, 162.0)]
+
+
+def test_combat_unit_row_records_fight_state():
+    unit = SimpleNamespace(
+        tag=7,
+        type_id=SimpleNamespace(name="ROACH"),
+        position=SimpleNamespace(x=40.0, y=50.0),
+        orders=[],
+        health=80.0,
+        health_max=145.0,
+        shield=0.0,
+        shield_max=0.0,
+        energy=0.0,
+        energy_max=0.0,
+        weapon_cooldown=0.7,
+        weapon_ready=False,
+        cloak=SimpleNamespace(name="NotCloaked"),
+        is_cloaked=False,
+        is_revealed=False,
+        is_burrowed=True,
+        is_flying=False,
+        is_visible=True,
+        is_hallucination=False,
+        is_detector=False,
+        is_attacking=True,
+        is_moving=False,
+        is_idle=False,
+        engaged_target_tag=99,
+        facing=1.2,
+        armor=1.0,
+        attack_upgrade_level=1,
+        armor_upgrade_level=0,
+        shield_upgrade_level=0,
+        ground_range=4.0,
+        air_range=0.0,
+        buffs=[SimpleNamespace(name="TUNNELING")],
+    )
+    row = combat_unit_row(unit, side="own")
+    assert row is not None
+    assert row["health"] == 80.0
+    assert row["weapon_cooldown"] == 0.7
+    assert row["burrowed"] is True
+    assert row["energy"] == 0.0
+    assert row["engaged_target_tag"] == 99
+    assert row["buffs"] == ["TUNNELING"]
+    assert "attack_upgrade" not in row
+    assert "armor_upgrade" not in row
+    assert "shield_upgrade" not in row
+
+
+def test_enemy_upgrade_detection_keeps_first_seen_time():
+    seen = {}
+    marine = SimpleNamespace(
+        type_id=SimpleNamespace(name="MARINE"),
+        is_visible=True,
+        is_flying=False,
+        is_structure=False,
+        attack_upgrade_level=1,
+        armor_upgrade_level=0,
+        shield_upgrade_level=0,
+        health_max=55.0,
+    )
+    hidden = SimpleNamespace(
+        type_id=SimpleNamespace(name="MARINE"),
+        is_visible=False,
+        is_flying=False,
+        is_structure=False,
+        attack_upgrade_level=3,
+        armor_upgrade_level=2,
+        shield_upgrade_level=0,
+        health_max=55.0,
+    )
+    note_enemy_upgrade_detections(seen, [hidden], 40.0)
+    assert seen == {}
+    note_enemy_upgrade_detections(seen, [marine], 80.0)
+    later = SimpleNamespace(
+        type_id=SimpleNamespace(name="MARINE"),
+        is_visible=True,
+        is_flying=False,
+        is_structure=False,
+        attack_upgrade_level=1,
+        armor_upgrade_level=1,
+        shield_upgrade_level=0,
+        health_max=55.0,
+    )
+    note_enemy_upgrade_detections(seen, [later], 120.0)
+    assert seen["infantry weapons+1"]["t"] == 80.0
+    assert seen["infantry weapons+1"]["unit"] == "MARINE"
+    assert seen["combat shield"]["t"] == 80.0
+    assert seen["infantry armor+1"]["t"] == 120.0
+    assert "infantry weapons+3" not in seen
+
+
+def test_combat_frame_and_disappearances():
+    ling = SimpleNamespace(
+        tag=7,
+        type_id=SimpleNamespace(name="ZERGLING"),
+        is_worker=False,
+        is_structure=False,
+        position=SimpleNamespace(x=10.0, y=12.0),
+        orders=[],
+        health=35.0,
+        health_max=35.0,
+    )
+    marine = SimpleNamespace(
+        tag=8,
+        type_id=SimpleNamespace(name="MARINE"),
+        position=SimpleNamespace(x=14.0, y=12.0),
+        orders=[],
+        health=45.0,
+        health_max=45.0,
+    )
+    first = combat_frame(
+        10.0,
+        224,
+        own_units=[ling],
+        own_structures=[],
+        enemy_units=[marine],
+        enemy_structures=[],
+    )
+    second = combat_frame(
+        10.2,
+        228,
+        own_units=[],
+        own_structures=[],
+        enemy_units=[marine],
+        enemy_structures=[],
+    )
+    assert first["own"][0]["type"] == "ZERGLING"
+    assert first["enemy"][0]["health"] == 45.0
+    gone = note_combat_disappearances(first, second)
+    assert gone[0]["tag"] == 7
+    assert gone[0]["health"] == 35.0
+    assert first["effects"] == []
+    assert first["liberator_sieges"] == []
+
+
+def test_combat_frame_records_effects_and_liberator_siege():
+    liberator = SimpleNamespace(
+        tag=21,
+        type_id=SimpleNamespace(name="LIBERATORAG"),
+        position=SimpleNamespace(x=30.0, y=40.0),
+        orders=[],
+        health=180.0,
+        health_max=180.0,
+        passengers_tags={3, 4},
+        cargo_used=2,
+        detect_range=0.0,
+        radar_range=0.0,
+        is_powered=False,
+    )
+    bile = SimpleNamespace(
+        id=SimpleNamespace(name="RAVAGERCORROSIVEBILECP"),
+        alliance=SimpleNamespace(name="Enemy"),
+        owner=2,
+        is_mine=False,
+        is_enemy=True,
+        radius=1.5,
+        positions=[SimpleNamespace(x=31.0, y=41.0)],
+    )
+    zone = SimpleNamespace(
+        id=SimpleNamespace(name="LIBERATORTARGETMORPHPERSISTENT"),
+        alliance=SimpleNamespace(name="Enemy"),
+        owner=2,
+        is_mine=False,
+        is_enemy=True,
+        radius=5.0,
+        positions=[SimpleNamespace(x=36.0, y=40.0)],
+    )
+    storm = SimpleNamespace(
+        id=SimpleNamespace(name="PSISTORMPERSISTENT"),
+        alliance=SimpleNamespace(name="Enemy"),
+        owner=2,
+        is_mine=False,
+        is_enemy=True,
+        radius=1.5,
+        positions=[SimpleNamespace(x=28.0, y=39.0)],
+    )
+    scan = SimpleNamespace(
+        id=SimpleNamespace(name="SCANNERSWEEP"),
+        alliance=SimpleNamespace(name="Enemy"),
+        owner=2,
+        is_mine=False,
+        is_enemy=True,
+        radius=13.0,
+        positions=[SimpleNamespace(x=30.0, y=40.0)],
+    )
+    frame = combat_frame(
+        12.0,
+        268,
+        own_units=[],
+        own_structures=[],
+        enemy_units=[liberator],
+        enemy_structures=[],
+        effects=[bile, zone, storm, scan],
+        power_sources=[
+            SimpleNamespace(
+                position=SimpleNamespace(x=20.0, y=20.0),
+                radius=6.5,
+                unit_tag=55,
+            )
+        ],
+    )
+    names = {row["name"] for row in frame["effects"]}
+    assert names == {
+        "RAVAGERCORROSIVEBILECP",
+        "LIBERATORTARGETMORPHPERSISTENT",
+        "PSISTORMPERSISTENT",
+        "SCANNERSWEEP",
+    }
+    bile_row = next(row for row in frame["effects"] if row["name"] == "RAVAGERCORROSIVEBILECP")
+    assert bile_row["positions"] == [[31.0, 41.0]]
+    assert bile_row["radius"] == 1.5
+    siege = frame["liberator_sieges"][0]
+    assert siege["tag"] == 21
+    assert siege["x"] == 30.0
+    assert siege["y"] == 40.0
+    assert siege["zone_positions"] == [[36.0, 40.0]]
+    assert siege["zone_radius"] == 5.0
+    assert frame["enemy"][0]["sieged"] is True
+    assert frame["enemy"][0]["passenger_tags"] == [3, 4] or set(frame["enemy"][0]["passenger_tags"]) == {3, 4}
+    assert frame["power_sources"][0]["tag"] == 55
+    assert combat_effect_row(bile)["name"] == "RAVAGERCORROSIVEBILECP"
+
+
+def test_report_lists_heavy_loss_followup(tmp_path):
+    from tools.analyze_teacher_replay import write_report
+
+    sample = Sample(
+        t=125.0,
+        loop=2800,
+        own_army_n=20,
+        enemy_combat_n=8,
+        own_workers=12,
+        own_bases=1,
+        idle_workers=0,
+        own_comp={"ZERGLING": 20},
+        enemy_comp={"MARINE": 8},
+        own_hp=700.0,
+        enemy_hp=360.0,
+        contact=True,
+        local_own=20,
+        local_enemy=8,
+        near_structure_own=0,
+        own_cx=96.0,
+        own_cy=158.0,
+        enemy_cx=100.0,
+        enemy_cy=158.0,
+        dist_to_enemy_main=20.0,
+    )
+    engagement = Engagement(
+        start_t=125.0,
+        end_t=160.0,
+        start_loop=1,
+        end_loop=2,
+        own_n_start=20,
+        own_n_peak=20,
+        own_n_end=6,
+        enemy_n_start=8,
+        enemy_n_peak=8,
+        own_comp_start={"ZERGLING": 20},
+        enemy_comp_start={"MARINE": 8},
+        own_comp_peak={"ZERGLING": 20},
+        enemy_comp_peak={"MARINE": 8},
+        own_hp_lost=420.0,
+        enemy_hp_lost=40.0,
+        underdog_frac=0.0,
+        siege_while_army_frac=0.0,
+        samples=10,
+    )
+    out_json = tmp_path / "loss.json"
+    out_md = tmp_path / "loss.md"
+    report = write_report(
+        replay_path=tmp_path / "loss.SC2Replay",
+        result="Defeat",
+        samples=[sample],
+        engagements=[engagement],
+        curve=[],
+        out_json=out_json,
+        out_md=out_md,
+    )
+    assert report["heavy_loss_windows"][0]["engagement"] == 1
+    text = out_md.read_text(encoding="utf-8")
+    assert "Heavy army losses" in text
+    assert "--combat --from-report" in text
+
+
+def _eco_unit(**kwargs):
+    pos = kwargs.pop("position", (0.0, 0.0))
+    unit = SimpleNamespace(
+        tag=kwargs.pop("tag", 1),
+        type_id=SimpleNamespace(name=kwargs.pop("name", "DRONE")),
+        position=SimpleNamespace(x=float(pos[0]), y=float(pos[1])),
+        orders=kwargs.pop("orders", []),
+        order_target=kwargs.pop("order_target", None),
+        is_gathering=kwargs.pop("is_gathering", False),
+        is_returning=kwargs.pop("is_returning", False),
+        is_idle=kwargs.pop("is_idle", False),
+        is_moving=kwargs.pop("is_moving", False),
+        is_carrying_minerals=kwargs.pop("is_carrying_minerals", False),
+        is_carrying_vespene=kwargs.pop("is_carrying_vespene", False),
+        is_ready=kwargs.pop("is_ready", True),
+        buffs=kwargs.pop("buffs", []),
+        mineral_contents=kwargs.pop("mineral_contents", None),
+        vespene_contents=kwargs.pop("vespene_contents", None),
+        assigned_harvesters=kwargs.pop("assigned_harvesters", 0),
+        ideal_harvesters=kwargs.pop("ideal_harvesters", 3),
+    )
+    for key, value in kwargs.items():
+        setattr(unit, key, value)
+
+    def distance_to(other):
+        ox = float(getattr(getattr(other, "position", other), "x", 0.0))
+        oy = float(getattr(getattr(other, "position", other), "y", 0.0))
+        return ((unit.position.x - ox) ** 2 + (unit.position.y - oy) ** 2) ** 0.5
+
+    unit.distance_to = distance_to
+    return unit
+
+
+def _eco_snapshot(workers, state, t=10.0, minerals=None, extractors=None, halls=None):
+    hall = _eco_unit(tag=100, name="HATCHERY", position=(10.0, 10.0))
+    patch = _eco_unit(
+        tag=200,
+        name="MINERALFIELD",
+        position=(14.0, 10.0),
+        mineral_contents=900,
+    )
+    extractor = _eco_unit(
+        tag=300,
+        name="EXTRACTOR",
+        position=(8.0, 12.0),
+        vespene_contents=1800,
+        assigned_harvesters=2,
+        ideal_harvesters=3,
+    )
+    return economy_snapshot(
+        t,
+        100,
+        workers=workers,
+        townhalls=halls or [hall],
+        minerals=minerals or [patch],
+        extractors=extractors or [extractor],
+        geysers=[],
+        minerals_bank=250,
+        vespene_bank=80,
+        supply_used=20,
+        supply_cap=28,
+        mineral_income=640.0,
+        gas_income=120.0,
+        state=state,
+    )
+
+
+def test_economy_saturation_counts_speed_mining_move():
+    state = new_economy_state()
+    gather = _eco_unit(
+        tag=7,
+        position=(14.0, 10.0),
+        order_target=200,
+        is_gathering=True,
+        orders=[SimpleNamespace(ability=SimpleNamespace(name="HARVEST_GATHER"), target=200)],
+    )
+    first = _eco_snapshot([gather], state, t=10.0)
+    assert first["bases"][0]["mineral_workers"] == 1
+    assert first["bases"][0]["seat_capacity"] == 2
+    assert first["bases"][0]["saturation"] == 0.5
+    moving = _eco_unit(
+        tag=7,
+        position=(13.0, 10.0),
+        order_target=None,
+        is_moving=True,
+        orders=[SimpleNamespace(ability=SimpleNamespace(name="MOVE"), target=None)],
+    )
+    second = _eco_snapshot([moving], state, t=10.4)
+    assert second["worker_rows"][0]["work_target"] == 200
+    assert second["worker_rows"][0]["role"] == "minerals"
+    assert second["bases"][0]["mineral_workers"] == 1
+    assert second["mineral_workers"] == 1
+
+
+def test_economy_counts_gas_workers_including_return():
+    state = new_economy_state()
+    miner = _eco_unit(
+        tag=8,
+        position=(8.0, 12.0),
+        order_target=300,
+        is_gathering=True,
+    )
+    returning = _eco_unit(
+        tag=9,
+        position=(9.0, 11.0),
+        is_returning=True,
+        is_carrying_vespene=True,
+        buffs=[SimpleNamespace(name="CARRYVESPENEGEYSERGAS")],
+    )
+    sample = _eco_snapshot([miner, returning], state, t=12.0)
+    assert sample["gas_workers"] == 2
+    assert sample["extractors"][0]["workers"] == 2
+    assert sample["extractors"][0]["remaining"] == 1800
+    assert sample["extractors"][0]["assigned_harvesters"] == 2
+    amounts = {row["tag"]: row["carry_amount"] for row in sample["worker_rows"]}
+    assert amounts[9] == 4
+
+
+def test_economy_records_remaining_minerals_and_carry_amount():
+    state = new_economy_state()
+    carrier = _eco_unit(
+        tag=11,
+        position=(12.0, 10.0),
+        order_target=200,
+        is_returning=True,
+        is_carrying_minerals=True,
+        buffs=[SimpleNamespace(name="CARRYMINERALFIELDMINERALS")],
+    )
+    rich = _eco_unit(
+        tag=12,
+        position=(12.5, 10.0),
+        is_carrying_minerals=True,
+        buffs=[SimpleNamespace(name="CARRYHIGHYIELDMINERALFIELDMINERALS")],
+    )
+    sample = _eco_snapshot([carrier, rich], state, t=14.0)
+    assert sample["patches"][0]["remaining"] == 900
+    amounts = {row["tag"]: row["carry_amount"] for row in sample["worker_rows"]}
+    assert amounts[11] == 5
+    assert amounts[12] == 7
+    assert worker_carry_info(carrier)["carry_kind"] == "minerals"
+    assert sample["mineral_income_per_min"] == 640.0
+    assert sample["gas_income_per_min"] == 120.0
+
+
+def test_economy_marks_worker_that_carries_and_never_returns():
+    state = new_economy_state()
+    stuck = _eco_unit(
+        tag=15,
+        position=(20.0, 20.0),
+        is_carrying_minerals=True,
+        is_returning=False,
+        is_moving=False,
+        buffs=[SimpleNamespace(name="CARRYMINERALFIELDMINERALS")],
+    )
+    _eco_snapshot([stuck], state, t=20.0)
+    _eco_snapshot([stuck], state, t=25.0)
+    periods = finalize_economy_stuck(state, 25.0)
+    assert periods
+    assert periods[0]["tag"] == 15
+    assert periods[0]["reason"] == "carrying_not_returning"
+    assert periods[0]["start_t"] == 20.0
+    assert periods[0]["end_t"] == 25.0
+
+
+def test_economy_window_parsing():
+    assert parse_economy_window("04:00-06:30") == (240.0, 390.0)
+    assert parse_economy_window("10-20") == (10.0, 20.0)
+    assert time_in_economy_windows(250.0, [(240.0, 390.0)]) is True
+    assert time_in_economy_windows(10.0, None) is True
+    assert time_in_economy_windows(500.0, [(240.0, 390.0)]) is False
+
+
+def test_economy_markdown_stays_summary_only():
+    state = new_economy_state()
+    worker = _eco_unit(
+        tag=77,
+        position=(14.0, 10.0),
+        order_target=200,
+        is_gathering=True,
+    )
+    sample = _eco_snapshot([worker], state, t=30.0)
+    text = "\n".join(economy_markdown_lines([sample], []))
+    assert "mineral income/min" in text
+    assert "saturation at start" in text
+    assert "gas at start" in text
+    assert "remaining at start" in text
+    assert "Stuck workers" in text
+    assert "worker_rows" not in text
+    assert "\"tag\": 77" not in text
+    assert "carry_amount" not in text

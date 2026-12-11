@@ -2337,6 +2337,69 @@ def _at_force_forward_form_up(
         return False
 
 
+def force_forward_front_cluster(
+    ready: Sequence[Any],
+    staging: Point2,
+    target: Point2,
+    home: Optional[Point2],
+    floor: int,
+) -> List[Any]:
+    """Divers gathered at the enemy front, including a pathing pocket off the pad.
+
+    Torches high ground can leave a dive-sized pack just outside the arrival
+    ring of ``force_forward_staging_point`` because the straight-line pad sits
+    across a cliff. Those bodies are already at the front and clustered, so
+    they must count as formed. A string split between the pad and the main
+    stays below ``floor`` inside one arrival radius and does not open.
+    """
+    if not isinstance(staging, Point2) or not isinstance(target, Point2):
+        return []
+    limit = float(_FORCE_FORWARD_STAGING_DIST) + float(_FORCE_FORWARD_ARRIVAL_RADIUS)
+    front: List[Any] = []
+    for unit in ready:
+        pos = getattr(unit, "position", None)
+        if not isinstance(pos, Point2):
+            continue
+        if _at_force_forward_form_up(
+            unit, staging, radius=_FORCE_FORWARD_ARRIVAL_RADIUS
+        ):
+            front.append(unit)
+            continue
+        try:
+            d_main = float(pos.distance_to(target))
+        except (TypeError, ValueError):
+            continue
+        if d_main > limit:
+            continue
+        if isinstance(home, Point2):
+            try:
+                if d_main >= float(pos.distance_to(home)):
+                    continue
+            except (TypeError, ValueError):
+                continue
+        front.append(unit)
+    need = max(1, int(floor))
+    clustered: List[Any] = []
+    radius = float(_FORCE_FORWARD_ARRIVAL_RADIUS)
+    for unit in front:
+        pos = getattr(unit, "position", None)
+        if not isinstance(pos, Point2):
+            continue
+        near = 0
+        for other in front:
+            op = getattr(other, "position", None)
+            if not isinstance(op, Point2):
+                continue
+            try:
+                if float(pos.distance_to(op)) <= radius:
+                    near += 1
+            except (TypeError, ValueError):
+                continue
+        if near >= need:
+            clustered.append(unit)
+    return clustered
+
+
 def _at_or_past_force_forward_staging(
     unit: Any,
     staging: Point2,
@@ -4132,11 +4195,100 @@ class StubCombatController:
         enemies: Sequence[Any],
         ready: Sequence[Any],
     ) -> List[Any]:
-        return [
+        """
+        Detected enemy buildings that still block mop search (L24 / L57).
+
+        Lifted Terran structures stay in this list even when the ground pack
+        cannot shoot them — otherwise L23 treats the map as empty and the
+        last revealed building is never finished.
+        """
+        out: List[Any] = []
+        for e in enemies:
+            if not _is_building_target(e):
+                continue
+            if pack_can_hit_enemy(ready, e) or enemy_requires_anti_air(e):
+                out.append(e)
+        return out
+
+    def _cleanup_flying_enemy_structures(
+        self,
+        bot: Any,
+        army: Sequence[Any],
+        enemies: Sequence[Any],
+        do: Any,
+    ) -> None:
+        """
+        L57: finish revealed lifted / flying structures.
+
+        Ground weapons cannot hit them. Queens (and any AA bodies already in
+        the army) chase and attack once no grounded enemy building remains.
+        The ground pack still follows so a landing building can be razed.
+        """
+        if do is None:
+            return
+        flyers = [
             e
-            for e in filter_attackable_enemies(enemies, ready)
-            if _is_building_target(e)
+            for e in enemies
+            if _is_building_target(e) and enemy_requires_anti_air(e)
         ]
+        if not flyers:
+            return
+        grounded = [
+            e
+            for e in enemies
+            if _is_building_target(e)
+            and not enemy_requires_anti_air(e)
+            and not _is_ignored_enemy_morph(e)
+        ]
+        if grounded:
+            return
+
+        hunters: List[Any] = [
+            u for u in army if unit_can_attack_air(u)
+        ]
+        for u in self._iter_own_units(bot):
+            if getattr(u, "type_id", None) != UnitTypeId.QUEEN:
+                continue
+            health = getattr(u, "health", 1)
+            try:
+                if health is not None and float(health) <= 0:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            hunters.append(u)
+        if not hunters:
+            # No AA yet — keep the ground pack on the flyer so it stays
+            # revealed and dies if it lands.
+            focus = flyers[0]
+            pos = getattr(focus, "position", None)
+            if isinstance(pos, Point2):
+                for u in army:
+                    do(u.attack(pos))
+            return
+
+        seen: Set[int] = set()
+        for hunter in hunters:
+            tag = getattr(hunter, "tag", None)
+            if tag is not None:
+                tid = int(tag)
+                if tid in seen:
+                    continue
+                seen.add(tid)
+            try:
+                target = min(
+                    flyers,
+                    key=lambda b, _h=hunter: float(_h.distance_to(b)),
+                )
+            except (TypeError, ValueError):
+                target = flyers[0]
+            do(hunter.attack(target))
+
+        focus_pos = getattr(flyers[0], "position", None)
+        if isinstance(focus_pos, Point2):
+            for u in army:
+                if unit_can_attack_air(u):
+                    continue
+                do(u.attack(focus_pos))
 
     @staticmethod
     def _nearest_building_point(
@@ -4600,7 +4752,10 @@ class StubCombatController:
                 u, staging, radius=_FORCE_FORWARD_ARRIVAL_RADIUS
             )
         ]
-        formed_n = max(len(gathered), len(arrived))
+        front_clustered = force_forward_front_cluster(
+            ready, staging, target, home, floor
+        )
+        formed_n = max(len(gathered), len(arrived), len(front_clustered))
         on_objective = any(_near_objective(u, target) for u in ready)
         full_commit_ready = force_forward_full_worker_commit(len(ready))
         # Mid-fight deathball continue only for a latched FULL worker commit.
@@ -4654,7 +4809,9 @@ class StubCombatController:
             self._fight_committed = False
             self._retreating_tags.clear()
             self._reset_commit_latches()
-            if short_retreat and len(gathered) >= floor:
+            if short_retreat and (
+                len(gathered) >= floor or len(front_clustered) >= floor
+            ):
                 # Reformed after poke — clear retreat; keep poke_size so we
                 # wait for more bodies before the next short open (L48).
                 self._short_harass_retreating = False
@@ -5212,6 +5369,21 @@ class StubCombatController:
         self._harass_tag = None
 
     def apply(self, bot: Any, combat_cmd: Optional[Command]) -> None:
+        try:
+            self._apply_combat(bot, combat_cmd)
+        finally:
+            do = getattr(bot, "do", None)
+            if do is not None and combat_cmd is not None:
+                army = [
+                    u
+                    for u in self._iter_own_units(bot)
+                    if _is_army_unit(u)
+                ]
+                self._cleanup_flying_enemy_structures(
+                    bot, army, self._iter_enemies(bot), do
+                )
+
+    def _apply_combat(self, bot: Any, combat_cmd: Optional[Command]) -> None:
         do = getattr(bot, "do", None)
         # Skip Baneling morphs — attack/rally would cancel them (iter16: 538g
         # bank, nest up, zero Banelings). Also skip units that already got a

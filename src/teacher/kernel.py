@@ -667,6 +667,18 @@ def apply_economy_intent(
             target_pos=_own_point(world),
         )
 
+    # Needed Overlords must keep the macro slot. Extra extractors, research,
+    # and bank expands otherwise occupy it while supply is blocked, so larva
+    # cannot spend and the mineral/gas bank climbs until a Hatch finishes.
+    if (
+        macro_gap is not None
+        and str(getattr(macro_gap, "kind", "") or "").upper() == "SUPPLY"
+        and macro_cmd is not None
+        and macro_cmd.command_type == CommandType.TRAIN
+        and macro_cmd.unit_type_id == UnitTypeId.OVERLORD
+    ):
+        new_macro = macro_cmd
+
     # L43/L44: detection + Hydra AA beat army / Glial / dual-gas for one frame.
     new_macro = _preserve_urgent_yaml_macro(
         world, macro_gap, macro_cmd, new_macro

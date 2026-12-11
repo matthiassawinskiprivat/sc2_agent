@@ -785,6 +785,50 @@ def test_force_forward_opens_on_arrival_ring_without_tight_clump():
     assert staging_only < len(lings)
 
 
+def test_force_forward_opens_when_torches_pack_stalls_off_staging():
+    """L32 Torches: a clustered pack stuck off the cliff-side pad must dive the main."""
+    home = Point2((124.5, 48.5))
+    main = Point2((124.5, 159.5))
+    staging = force_forward_staging_point(main, home)
+    assert abs(float(staging.x) - 124.5) < 0.2
+    assert abs(float(staging.y) - 121.5) < 0.2
+    # Replay positions: 14 Lings piled near (113, 141), ~22 from staging,
+    # outside the arrival ring, ordered at the unreachable pad.
+    lings = [
+        _ling(tag=i, x=112.0 + (i % 4) * 0.4, y=140.3 + (i % 3) * 0.4)
+        for i in range(1, 15)
+    ]
+    for u in lings:
+        assert float(u.position.distance_to(staging)) > _FORCE_FORWARD_ARRIVAL_RADIUS
+    bot = _bot(lings, [], home=home, enemy_start=main)
+    ctrl = StubCombatController()
+    ctrl.apply(
+        bot,
+        Command(
+            command_type=CommandType.ATTACK,
+            target_pos=main,
+            engage_army=False,
+            force_forward=True,
+        ),
+    )
+    assert ctrl._holding_for_wave is False
+    assert ctrl._fight_committed is True
+    staging_only = 0
+    toward_main = 0
+    for u in lings:
+        if u.attack.called:
+            toward_main += 1
+            continue
+        if u.move.called:
+            dest = u.move.call_args[0][0]
+            if float(Point2((dest.x, dest.y)).distance_to(staging)) < 1.0:
+                staging_only += 1
+            elif float(Point2((dest.x, dest.y)).distance_to(main)) < 1.0:
+                toward_main += 1
+    assert staging_only == 0
+    assert toward_main >= 12
+
+
 def test_force_forward_opens_under_fire_without_tight_clump():
     """
     L32 under-fire: dive-sized pack shot by a Marine below the ramp must open,

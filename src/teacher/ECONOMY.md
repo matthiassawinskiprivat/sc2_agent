@@ -93,6 +93,10 @@ Terran / Protoss sections below are **stubs** so later teachers do not dump race
    train **zero** more Overlords (they no longer raise the cap). Regression:
    `tests/test_teacher_supply.py` (`test_no_overlords_when_supply_cap_at_200`,
    `test_overlords_clamp_to_cap_headroom`).
+   When the supply gap asks for Overlords, that train keeps the macro slot.
+   Extra extractors, affordable research, and bank expands must not replace it
+   while supply is too tight for the next army dump. Regression:
+   `test_needed_overlords_keep_macro_over_extra_extractor`.
 4. **Eco vs defense:**
    - `drone_cap = 16 * bases + 3 * ready_extractors` (strategy caps may clamp lower)
    - `army_floor` is strategy-defined (Roach transitions often `max(6, 2 * bases)`)

@@ -26,7 +26,20 @@ if str(ROOT) not in sys.path:
 
 # Engagement heuristics
 SAMPLE_EVERY_LOOPS = 16  # ~1s at faster
+COMBAT_SAMPLE_EVERY_LOOPS = 4  # ~0.18s, enough to see weapon cooldown
+ECONOMY_SAMPLE_EVERY_LOOPS = 8  # ~0.36s, enough to see cargo pickup and return
+ECONOMY_STUCK_S = 4.0
+ECONOMY_GATHER_STUCK_S = 6.0
+ECONOMY_BASE_RADIUS = 15.0
+ECONOMY_LOCAL_PATCH_RADIUS = 12.0
+MINERAL_CARRY_AMOUNT = 5
+HIGH_YIELD_CARRY_AMOUNT = 7
+GAS_CARRY_AMOUNT = 4
 CURVE_EVERY_LOOPS = 112  # ~5s
+HEAVY_LOSS_HP = 200.0
+HEAVY_LOSS_ARMY_DROP = 6
+COMBAT_WINDOW_PAD_S = 2.0
+COMBAT_CONTACT_TAIL_S = 4.0
 COMPOSITION_EVERY_S = 30.0  # own unit census, including workers and structures
 MIN_OWN_ARMY = 6
 CONTACT_RADIUS = 15.0
@@ -1429,6 +1442,215 @@ def count_approach_dive_move_only_under_fire(
     return n
 
 
+def _order_target_xy(target: Any) -> Optional[List[float]]:
+    """World point of an order target, when the target is a position."""
+    if target is None or isinstance(target, (int, float)):
+        return None
+    try:
+        if hasattr(target, "x") and hasattr(target, "y"):
+            return [round(float(target.x), 1), round(float(target.y), 1)]
+        if isinstance(target, (tuple, list)) and len(target) >= 2:
+            return [round(float(target[0]), 1), round(float(target[1]), 1)]
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def unit_position_row(unit: Any) -> Optional[Dict[str, Any]]:
+    """One unit's tag, type, position, and current orders."""
+    pos = getattr(unit, "position", None)
+    if pos is None:
+        return None
+    try:
+        x = round(float(pos.x), 1)
+        y = round(float(pos.y), 1)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    orders: List[Dict[str, Any]] = []
+    for order in list(getattr(unit, "orders", None) or []):
+        ability = getattr(order, "ability", None)
+        name = getattr(ability, "name", None)
+        if name is None:
+            name = str(ability) if ability is not None else ""
+        target = getattr(order, "target", None)
+        row: Dict[str, Any] = {"ability": str(name)}
+        xy = _order_target_xy(target)
+        if xy is not None:
+            row["target"] = xy
+        elif isinstance(target, int):
+            row["target_tag"] = int(target)
+        orders.append(row)
+    tag = getattr(unit, "tag", None)
+    try:
+        tag_i = int(tag) if tag is not None else None
+    except (TypeError, ValueError):
+        tag_i = None
+    return {
+        "tag": tag_i,
+        "type": type_name(unit),
+        "x": x,
+        "y": y,
+        "orders": orders,
+    }
+
+
+def _point_xy(point: Any) -> Optional[List[float]]:
+    """Round a map point to one decimal, or None."""
+    if point is None:
+        return None
+    try:
+        if hasattr(point, "x") and hasattr(point, "y"):
+            return [round(float(point.x), 1), round(float(point.y), 1)]
+        if isinstance(point, (tuple, list)) and len(point) >= 2:
+            return [round(float(point[0]), 1), round(float(point[1]), 1)]
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def ramp_landmark(ramp: Any) -> Optional[Dict[str, Any]]:
+    """Top and bottom centers of one map ramp."""
+    top = _point_xy(getattr(ramp, "top_center", None))
+    bottom = _point_xy(getattr(ramp, "bottom_center", None))
+    if top is None and bottom is None:
+        return None
+    return {"top": top, "bottom": bottom}
+
+
+def _nearest_ramp(
+    ramps: Sequence[Any], anchor: Optional[Sequence[float]]
+) -> Optional[Dict[str, Any]]:
+    if not ramps or anchor is None or len(anchor) < 2:
+        return None
+    best = None
+    best_d = None
+    for ramp in ramps:
+        mark = ramp_landmark(ramp)
+        if mark is None:
+            continue
+        pt = mark.get("top") or mark.get("bottom")
+        if pt is None:
+            continue
+        d = math.hypot(float(pt[0]) - float(anchor[0]), float(pt[1]) - float(anchor[1]))
+        if best_d is None or d < best_d:
+            best_d = d
+            best = mark
+    return best
+
+
+def collect_map_landmarks(
+    bot: Any,
+    enemy_main: Optional[Tuple[float, float]] = None,
+) -> Dict[str, Any]:
+    """Start locations, expansion sites, and main ramps, recorded once."""
+    own = _point_xy(getattr(bot, "start_location", None))
+    starts: List[List[float]] = []
+    for loc in list(getattr(bot, "enemy_start_locations", None) or []):
+        xy = _point_xy(loc)
+        if xy is not None and xy not in starts:
+            starts.append(xy)
+    expansions: List[List[float]] = []
+    raw = None
+    try:
+        raw = getattr(bot, "expansion_locations_list", None)
+    except Exception:
+        raw = None
+    if not raw:
+        raw = getattr(bot, "_expansion_positions_list", None)
+    for loc in list(raw or []):
+        xy = _point_xy(loc)
+        if xy is not None and xy not in expansions:
+            expansions.append(xy)
+    expansions.sort()
+    game_info = getattr(bot, "game_info", None)
+    ramps_raw = list(getattr(game_info, "map_ramps", None) or [])
+    ramps = [mark for mark in (ramp_landmark(r) for r in ramps_raw) if mark is not None]
+    enemy_xy = (
+        [round(float(enemy_main[0]), 1), round(float(enemy_main[1]), 1)]
+        if enemy_main is not None
+        else (starts[0] if starts else None)
+    )
+    map_name = getattr(game_info, "map_name", None)
+    local_map = getattr(game_info, "local_map_path", None)
+    file_stem = Path(str(local_map)).stem if local_map else None
+    return {
+        "own_start": own,
+        "enemy_starts": starts,
+        "enemy_main": enemy_xy,
+        "expansions": expansions,
+        "ramps": ramps,
+        "own_main_ramp": _nearest_ramp(ramps_raw, own),
+        "enemy_main_ramp": _nearest_ramp(ramps_raw, enemy_xy),
+        "map_name": map_name,
+        "map_file": file_stem,
+    }
+
+
+def note_enemy_buildings_seen(
+    seen: Dict[int, Dict[str, Any]],
+    structures: Sequence[Dict[str, Any]],
+    t_fmt: str,
+) -> None:
+    """Remember enemy buildings after they leave vision."""
+    for row in structures:
+        tag = row.get("tag")
+        if tag is None:
+            continue
+        try:
+            key = int(tag)
+        except (TypeError, ValueError):
+            continue
+        prev = seen.get(key)
+        if prev is None:
+            kept = dict(row)
+            kept["first_seen"] = t_fmt
+            kept["last_seen"] = t_fmt
+            seen[key] = kept
+            continue
+        for field_name in ("type", "x", "y", "orders"):
+            if field_name in row:
+                prev[field_name] = row[field_name]
+        prev["last_seen"] = t_fmt
+
+
+def position_snapshot(
+    t: float,
+    *,
+    own_units: Sequence[Any],
+    enemy_units: Sequence[Any],
+    enemy_structures: Sequence[Any],
+    enemy_main: Optional[Tuple[float, float]] = None,
+    own_start: Optional[Tuple[float, float]] = None,
+) -> Dict[str, Any]:
+    """Detailed positions for own army, visible enemy units, and enemy buildings."""
+
+    def _rows(units: Sequence[Any], pred=None) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for unit in units:
+            if pred is not None and not pred(unit):
+                continue
+            row = unit_position_row(unit)
+            if row is not None:
+                out.append(row)
+        return out
+
+    own_army = _rows(own_units, is_army_unit)
+    own_scouts = _rows(
+        own_units,
+        lambda u: type_name(u) in ("OVERLORD", "OVERSEER", "OVERSEERSIEGEMODE"),
+    )
+    return {
+        "t": round(float(t), 1),
+        "t_fmt": format_time(float(t)),
+        "own_start": list(own_start) if own_start is not None else None,
+        "enemy_main": list(enemy_main) if enemy_main is not None else None,
+        "own_army": own_army,
+        "own_overlords": own_scouts,
+        "enemy_units": _rows(enemy_units),
+        "enemy_structures": _rows(enemy_structures),
+    }
+
+
 def centroid_xy(units: Sequence[Any]) -> Optional[Tuple[float, float]]:
     pts = []
     for u in units:
@@ -2370,6 +2592,1244 @@ def diagnose_game(
     return flags
 
 
+def parse_economy_window(text: str) -> Tuple[float, float]:
+    """Parse an economy window with the same START-END form as combat mode."""
+    try:
+        return parse_combat_window(text)
+    except ValueError as exc:
+        raise ValueError(str(exc).replace("combat window", "economy window")) from exc
+
+
+def time_in_economy_windows(
+    t: float, windows: Optional[Sequence[Tuple[float, float]]]
+) -> bool:
+    if not windows:
+        return True
+    return time_in_combat_windows(t, windows)
+
+
+def new_economy_state() -> Dict[str, Any]:
+    return {
+        "last_target": {},
+        "carry_since": {},
+        "order_since": {},
+        "order_key": {},
+        "prev_hall_dist": {},
+        "gather_since": {},
+        "gather_contents": {},
+        "stuck_open": {},
+        "stuck_done": [],
+    }
+
+
+def _unit_tag(unit: Any) -> Optional[int]:
+    tag = getattr(unit, "tag", None)
+    try:
+        return int(tag) if tag is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _unit_xy(unit: Any) -> Tuple[Optional[float], Optional[float]]:
+    pos = getattr(unit, "position", None)
+    if pos is None:
+        return None, None
+    try:
+        return round(float(pos.x), 2), round(float(pos.y), 2)
+    except (TypeError, ValueError, AttributeError):
+        return None, None
+
+
+def _dist_units(a: Any, b: Any) -> Optional[float]:
+    try:
+        return float(a.distance_to(b))
+    except Exception:
+        ax, ay = _unit_xy(a)
+        bx, by = _unit_xy(b)
+        if None in (ax, ay, bx, by):
+            return None
+        return math.hypot(float(ax) - float(bx), float(ay) - float(by))
+
+
+def _buff_names(unit: Any) -> Set[str]:
+    names: Set[str] = set()
+    try:
+        for buff in list(getattr(unit, "buffs", None) or []):
+            names.add(str(getattr(buff, "name", buff) or "").upper())
+    except Exception:
+        return names
+    return names
+
+
+def worker_carry_info(unit: Any) -> Dict[str, Any]:
+    """Carrying flags and the amount those buffs represent."""
+    names = _buff_names(unit)
+    high_yield = "CARRYHIGHYIELDMINERALFIELDMINERALS" in names
+    minerals = bool(getattr(unit, "is_carrying_minerals", False)) or high_yield or (
+        "CARRYMINERALFIELDMINERALS" in names
+    )
+    gas = bool(getattr(unit, "is_carrying_vespene", False)) or any(
+        "VESPENE" in name and "CARRY" in name for name in names
+    )
+    amount = 0
+    kind = None
+    if high_yield:
+        amount = HIGH_YIELD_CARRY_AMOUNT
+        kind = "high_yield_minerals"
+        minerals = True
+    elif minerals:
+        amount = MINERAL_CARRY_AMOUNT
+        kind = "minerals"
+    elif gas:
+        amount = GAS_CARRY_AMOUNT
+        kind = "gas"
+    return {
+        "carrying_minerals": bool(minerals),
+        "carrying_high_yield": bool(high_yield),
+        "carrying_gas": bool(gas),
+        "carry_kind": kind,
+        "carry_amount": amount,
+    }
+
+
+def _order_signature(unit: Any) -> str:
+    parts = []
+    for order in list(getattr(unit, "orders", None) or []):
+        ability = getattr(order, "ability", None)
+        name = str(getattr(ability, "name", ability) or "")
+        target = getattr(order, "target", None)
+        parts.append(f"{name}:{target}")
+    return "|".join(parts)
+
+
+def _order_rows(unit: Any) -> List[Dict[str, Any]]:
+    row = unit_position_row(unit)
+    if row is None:
+        return []
+    return list(row.get("orders") or [])
+
+
+def _contents(unit: Any, attr: str) -> Optional[int]:
+    raw = getattr(unit, attr, None)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _nearest_townhall(
+    unit: Any, townhalls: Sequence[Any]
+) -> Tuple[Optional[Any], Optional[float]]:
+    best = None
+    best_d = None
+    for hall in townhalls:
+        dist = _dist_units(unit, hall)
+        if dist is None:
+            continue
+        if best_d is None or dist < best_d:
+            best_d = dist
+            best = hall
+    return best, best_d
+
+
+def _resource_contents_by_tag(
+    minerals: Sequence[Any], extractors: Sequence[Any], geysers: Sequence[Any]
+) -> Dict[int, int]:
+    out: Dict[int, int] = {}
+    for patch in minerals:
+        tag = _unit_tag(patch)
+        amount = _contents(patch, "mineral_contents")
+        if tag is not None and amount is not None:
+            out[tag] = amount
+    for geyser in list(extractors) + list(geysers):
+        tag = _unit_tag(geyser)
+        amount = _contents(geyser, "vespene_contents")
+        if tag is not None and amount is not None:
+            out[tag] = amount
+    return out
+
+
+def _close_stuck(
+    state: Dict[str, Any],
+    key: Tuple[int, str],
+    t: float,
+    *,
+    min_s: float,
+) -> None:
+    opened = state["stuck_open"].pop(key, None)
+    if not opened:
+        return
+    start = float(opened["start_t"])
+    if float(t) - start < float(min_s):
+        return
+    state["stuck_done"].append(
+        {
+            "tag": key[0],
+            "reason": key[1],
+            "start_t": round(start, 2),
+            "end_t": round(float(t), 2),
+            "start_fmt": format_time(start),
+            "end_fmt": format_time(float(t)),
+            "duration_s": round(float(t) - start, 2),
+        }
+    )
+
+
+def finalize_economy_stuck(state: Dict[str, Any], t: float) -> List[Dict[str, Any]]:
+    for key, opened in list(state.get("stuck_open", {}).items()):
+        min_s = (
+            ECONOMY_GATHER_STUCK_S
+            if key[1] == "gathering_no_progress"
+            else ECONOMY_STUCK_S
+        )
+        _close_stuck(state, key, float(t), min_s=min_s)
+    return list(state.get("stuck_done") or [])
+
+
+def _note_stuck(
+    state: Dict[str, Any],
+    tag: int,
+    reason: str,
+    active: bool,
+    t: float,
+) -> None:
+    key = (int(tag), reason)
+    min_s = ECONOMY_GATHER_STUCK_S if reason == "gathering_no_progress" else ECONOMY_STUCK_S
+    if active:
+        state["stuck_open"].setdefault(key, {"start_t": float(t)})
+        return
+    if key in state["stuck_open"]:
+        _close_stuck(state, key, float(t), min_s=min_s)
+
+
+def economy_snapshot(
+    t: float,
+    loop: int,
+    *,
+    workers: Sequence[Any],
+    townhalls: Sequence[Any],
+    minerals: Sequence[Any],
+    extractors: Sequence[Any],
+    geysers: Sequence[Any],
+    minerals_bank: int,
+    vespene_bank: int,
+    supply_used: int,
+    supply_cap: int,
+    mineral_income: Optional[float],
+    gas_income: Optional[float],
+    state: Dict[str, Any],
+) -> Dict[str, Any]:
+    """One economy sample with saturation, cargo, and remaining resources."""
+    contents = _resource_contents_by_tag(minerals, extractors, geysers)
+    mineral_by_tag = {
+        tag: patch
+        for patch in minerals
+        if (tag := _unit_tag(patch)) is not None
+    }
+    extractor_by_tag = {
+        tag: ext
+        for ext in extractors
+        if (tag := _unit_tag(ext)) is not None
+    }
+    geyser_to_extractor: Dict[int, int] = {}
+    for geyser in geysers:
+        gtag = _unit_tag(geyser)
+        if gtag is None:
+            continue
+        nearest = None
+        nearest_d = None
+        for ext in extractors:
+            dist = _dist_units(geyser, ext)
+            if dist is None or dist > 3.0:
+                continue
+            if nearest_d is None or dist < nearest_d:
+                nearest_d = dist
+                nearest = _unit_tag(ext)
+        if nearest is not None:
+            geyser_to_extractor[gtag] = nearest
+
+    gas_tags = set(extractor_by_tag) | set(geyser_to_extractor)
+    worker_rows: List[Dict[str, Any]] = []
+    mineral_workers = 0
+    gas_workers = 0
+    long_distance = 0
+    idle_n = 0
+    unprod_n = 0
+    workers_on_patch: Dict[int, int] = {}
+    workers_on_extractor: Dict[int, int] = {}
+    base_mineral_workers: Dict[int, int] = {}
+
+    for worker in workers:
+        tag = _unit_tag(worker)
+        if tag is None:
+            continue
+        carry = worker_carry_info(worker)
+        target = _order_target_tag(worker)
+        if target is not None and target in geyser_to_extractor:
+            target = geyser_to_extractor[target]
+        gathering = bool(getattr(worker, "is_gathering", False))
+        returning = bool(getattr(worker, "is_returning", False))
+        idle = worker_is_idle(worker)
+        moving = bool(getattr(worker, "is_moving", False))
+        if target is not None and (target in mineral_by_tag or target in extractor_by_tag):
+            state["last_target"][tag] = int(target)
+        work_target = state["last_target"].get(tag)
+        if carry["carrying_gas"] or (
+            work_target in extractor_by_tag and (gathering or returning or moving or carry["carrying_gas"])
+        ):
+            role = "gas"
+        elif carry["carrying_minerals"] or (
+            work_target in mineral_by_tag and (gathering or returning or moving or carry["carrying_minerals"])
+        ):
+            role = "minerals"
+        elif target in extractor_by_tag or target in gas_tags:
+            role = "gas"
+            state["last_target"][tag] = int(target if target in extractor_by_tag else geyser_to_extractor.get(target, target))
+            work_target = state["last_target"][tag]
+        else:
+            role = "other"
+
+        if idle:
+            idle_n += 1
+        if worker_is_unproductive(worker):
+            unprod_n += 1
+
+        hall, hall_dist = _nearest_townhall(worker, townhalls)
+        hall_tag = _unit_tag(hall) if hall is not None else None
+        patch = mineral_by_tag.get(work_target) if work_target is not None else None
+        patch_hall, patch_hall_dist = (
+            _nearest_townhall(patch, townhalls) if patch is not None else (None, None)
+        )
+        long_distance_worker = bool(
+            role == "minerals"
+            and patch_hall_dist is not None
+            and patch_hall_dist > ECONOMY_BASE_RADIUS
+        )
+        if role == "minerals":
+            mineral_workers += 1
+            if long_distance_worker:
+                long_distance += 1
+            elif patch_hall is not None:
+                base_tag = _unit_tag(patch_hall)
+                if base_tag is not None:
+                    base_mineral_workers[base_tag] = base_mineral_workers.get(base_tag, 0) + 1
+            if work_target in mineral_by_tag:
+                workers_on_patch[int(work_target)] = workers_on_patch.get(int(work_target), 0) + 1
+        if role == "gas":
+            gas_workers += 1
+            gas_target = work_target
+            if carry["carrying_gas"] and extractors:
+                nearest_ext, _dist = _nearest_townhall(worker, extractors)
+                # nearest extractor, not townhall: reuse distance loop
+                best = None
+                best_d = None
+                for ext in extractors:
+                    dist = _dist_units(worker, ext)
+                    if dist is None:
+                        continue
+                    if best_d is None or dist < best_d:
+                        best_d = dist
+                        best = _unit_tag(ext)
+                if best is not None:
+                    gas_target = best
+            if gas_target in extractor_by_tag:
+                workers_on_extractor[int(gas_target)] = (
+                    workers_on_extractor.get(int(gas_target), 0) + 1
+                )
+
+        if carry["carry_amount"] > 0:
+            state["carry_since"].setdefault(tag, float(t))
+        else:
+            state["carry_since"].pop(tag, None)
+        signature = _order_signature(worker)
+        if state["order_key"].get(tag) != signature:
+            state["order_key"][tag] = signature
+            state["order_since"][tag] = float(t)
+        carry_s = (
+            round(float(t) - float(state["carry_since"][tag]), 2)
+            if tag in state["carry_since"]
+            else 0.0
+        )
+        order_s = round(float(t) - float(state["order_since"].get(tag, t)), 2)
+
+        prev_dist = state["prev_hall_dist"].get(tag)
+        moving_toward_hall = (
+            hall_dist is not None
+            and prev_dist is not None
+            and float(hall_dist) < float(prev_dist) - 0.05
+        )
+        if hall_dist is not None:
+            state["prev_hall_dist"][tag] = float(hall_dist)
+
+        carrying = carry["carry_amount"] > 0
+        _note_stuck(
+            state,
+            tag,
+            "carrying_not_returning",
+            carrying and not returning and not moving_toward_hall,
+            float(t),
+        )
+        _note_stuck(
+            state,
+            tag,
+            "returning_empty",
+            returning and not carrying,
+            float(t),
+        )
+
+        target_amount = contents.get(int(work_target)) if work_target is not None else None
+        if gathering and not carrying and work_target is not None:
+            prev_amount = state["gather_contents"].get(tag)
+            if tag not in state["gather_since"] or prev_amount != target_amount:
+                state["gather_since"][tag] = float(t)
+                state["gather_contents"][tag] = target_amount
+            stalled = float(t) - float(state["gather_since"][tag]) >= ECONOMY_GATHER_STUCK_S
+        else:
+            state["gather_since"].pop(tag, None)
+            state["gather_contents"].pop(tag, None)
+            stalled = False
+        _note_stuck(state, tag, "gathering_no_progress", stalled, float(t))
+
+        waiting_outside = False
+        if (
+            role == "gas"
+            and work_target in extractor_by_tag
+            and not carrying
+        ):
+            ext = extractor_by_tag[int(work_target)]
+            dist_ext = _dist_units(worker, ext)
+            inside_count = int(getattr(ext, "assigned_harvesters", 0) or 0)
+            if dist_ext is not None and dist_ext > 2.2 and inside_count >= 3:
+                waiting_outside = True
+        _note_stuck(state, tag, "waiting_outside_full_extractor", waiting_outside, float(t))
+
+        near_resource = False
+        if idle and not carrying:
+            for resource in list(minerals) + list(extractors):
+                dist = _dist_units(worker, resource)
+                if dist is not None and dist <= 2.5:
+                    near_resource = True
+                    break
+        _note_stuck(state, tag, "idle_beside_resource", near_resource, float(t))
+
+        x, y = _unit_xy(worker)
+        if idle:
+            activity = "idle"
+        elif returning:
+            activity = "returning"
+        elif gathering:
+            activity = "gathering"
+        elif moving:
+            activity = "moving"
+        else:
+            activity = "other"
+        worker_rows.append(
+            {
+                "tag": tag,
+                "x": x,
+                "y": y,
+                "orders": _order_rows(worker),
+                "order_target": target,
+                "activity": activity,
+                "role": role,
+                "carrying_minerals": carry["carrying_minerals"],
+                "carrying_high_yield": carry["carrying_high_yield"],
+                "carrying_gas": carry["carrying_gas"],
+                "carry_kind": carry["carry_kind"],
+                "carry_amount": carry["carry_amount"],
+                "work_target": work_target,
+                "carry_s": carry_s,
+                "order_s": order_s,
+                "long_distance": long_distance_worker,
+                "base_tag": hall_tag,
+            }
+        )
+
+    bases_out: List[Dict[str, Any]] = []
+    for hall in townhalls:
+        hall_tag = _unit_tag(hall)
+        if hall_tag is None:
+            continue
+        patches = []
+        for patch in minerals:
+            dist = _dist_units(patch, hall)
+            if dist is None or dist > ECONOMY_BASE_RADIUS:
+                continue
+            nearest, _nearest_d = _nearest_townhall(patch, townhalls)
+            if _unit_tag(nearest) != hall_tag:
+                continue
+            patches.append(patch)
+        live_patches = [
+            patch
+            for patch in patches
+            if (_contents(patch, "mineral_contents") or 0) > 0
+        ]
+        seats = 2 * len(live_patches)
+        assigned = int(base_mineral_workers.get(hall_tag, 0))
+        saturation = round(assigned / seats, 3) if seats else 0.0
+        x, y = _unit_xy(hall)
+        bases_out.append(
+            {
+                "tag": hall_tag,
+                "type": type_name(hall),
+                "x": x,
+                "y": y,
+                "ready": bool(getattr(hall, "is_ready", True)),
+                "patch_tags": [_unit_tag(patch) for patch in patches],
+                "live_patches": len(live_patches),
+                "seat_capacity": seats,
+                "mineral_workers": assigned,
+                "saturation": saturation,
+            }
+        )
+
+    patch_rows = []
+    for patch in minerals:
+        tag = _unit_tag(patch)
+        x, y = _unit_xy(patch)
+        nearest, dist = _nearest_townhall(patch, townhalls)
+        patch_rows.append(
+            {
+                "tag": tag,
+                "type": type_name(patch),
+                "x": x,
+                "y": y,
+                "remaining": _contents(patch, "mineral_contents"),
+                "workers": int(workers_on_patch.get(tag, 0)) if tag is not None else 0,
+                "base_tag": _unit_tag(nearest) if nearest is not None else None,
+                "long_distance": bool(dist is not None and dist > ECONOMY_BASE_RADIUS),
+            }
+        )
+
+    extractor_rows = []
+    for ext in extractors:
+        tag = _unit_tag(ext)
+        x, y = _unit_xy(ext)
+        remaining = _contents(ext, "vespene_contents")
+        if remaining is None:
+            for geyser in geysers:
+                dist = _dist_units(ext, geyser)
+                if dist is not None and dist <= 3.0:
+                    remaining = _contents(geyser, "vespene_contents")
+                    break
+        extractor_rows.append(
+            {
+                "tag": tag,
+                "type": type_name(ext),
+                "x": x,
+                "y": y,
+                "remaining": remaining,
+                "workers": int(workers_on_extractor.get(tag, 0)) if tag is not None else 0,
+                "assigned_harvesters": int(getattr(ext, "assigned_harvesters", 0) or 0),
+                "ideal_harvesters": int(getattr(ext, "ideal_harvesters", 0) or 0),
+            }
+        )
+
+    return {
+        "t": round(float(t), 2),
+        "t_fmt": format_time(float(t)),
+        "loop": int(loop),
+        "minerals": int(minerals_bank),
+        "vespene": int(vespene_bank),
+        "supply_used": int(supply_used),
+        "supply_cap": int(supply_cap),
+        "mineral_income_per_min": None
+        if mineral_income is None
+        else round(float(mineral_income), 1),
+        "gas_income_per_min": None if gas_income is None else round(float(gas_income), 1),
+        "workers": len(worker_rows),
+        "idle_workers": idle_n,
+        "unproductive_workers": unprod_n,
+        "mineral_workers": mineral_workers,
+        "gas_workers": gas_workers,
+        "long_distance_mineral_workers": long_distance,
+        "bases": bases_out,
+        "patches": patch_rows,
+        "extractors": extractor_rows,
+        "worker_rows": worker_rows,
+    }
+
+
+def economy_markdown_lines(
+    samples: Sequence[Dict[str, Any]],
+    stuck: Sequence[Dict[str, Any]],
+) -> List[str]:
+    """Compact economy summary without per-worker rows."""
+    lines = [
+        "## Economy detail",
+        "",
+        "Income, saturation, gas occupancy, remaining resources, and stuck workers.",
+        "",
+    ]
+    if not samples:
+        lines.append("_No economy samples._")
+        lines.append("")
+        return lines
+
+    lines.extend(
+        [
+            "| t | minerals | gas | mineral income/min | gas income/min | workers | mineral workers | gas workers | long-distance |",
+            "|---|----------|-----|--------------------|----------------|---------|-----------------|-------------|---------------|",
+        ]
+    )
+    last_t = None
+    for row in samples:
+        t = float(row.get("t") or 0.0)
+        if last_t is not None and t - last_t < 30.0 and row is not samples[-1]:
+            continue
+        last_t = t
+        lines.append(
+            f"| {row.get('t_fmt')} | {row.get('minerals')} | {row.get('vespene')} | "
+            f"{row.get('mineral_income_per_min')} | {row.get('gas_income_per_min')} | "
+            f"{row.get('workers')} | {row.get('mineral_workers')} | {row.get('gas_workers')} | "
+            f"{row.get('long_distance_mineral_workers')} |"
+        )
+    lines.append("")
+
+    def _base_line(sample: Dict[str, Any]) -> str:
+        parts = []
+        for base in sample.get("bases") or []:
+            parts.append(
+                f"{base.get('tag')}: {base.get('mineral_workers')}/{base.get('seat_capacity')} "
+                f"({base.get('saturation')})"
+            )
+        return ", ".join(parts) if parts else "-"
+
+    def _gas_line(sample: Dict[str, Any]) -> str:
+        parts = []
+        for ext in sample.get("extractors") or []:
+            parts.append(
+                f"{ext.get('tag')}: {ext.get('workers')} observed, "
+                f"assigned {ext.get('assigned_harvesters')}/{ext.get('ideal_harvesters')}, "
+                f"left {ext.get('remaining')}"
+            )
+        return "; ".join(parts) if parts else "-"
+
+    def _remaining(sample: Dict[str, Any]) -> str:
+        minerals_left = sum(int(p.get("remaining") or 0) for p in sample.get("patches") or [])
+        gas_left = sum(int(e.get("remaining") or 0) for e in sample.get("extractors") or [])
+        lowest = None
+        for patch in sample.get("patches") or []:
+            amount = patch.get("remaining")
+            if amount is None:
+                continue
+            if lowest is None or int(amount) < lowest:
+                lowest = int(amount)
+        return f"minerals left {minerals_left}, gas left {gas_left}, lowest patch {lowest}"
+
+    first = samples[0]
+    last = samples[-1]
+    lines.extend(
+        [
+            f"- saturation at start ({first.get('t_fmt')}): {_base_line(first)}",
+            f"- saturation at end ({last.get('t_fmt')}): {_base_line(last)}",
+            f"- gas at start: {_gas_line(first)}",
+            f"- gas at end: {_gas_line(last)}",
+            f"- remaining at start: {_remaining(first)}",
+            f"- remaining at end: {_remaining(last)}",
+            "",
+            "Stuck workers:",
+            "",
+        ]
+    )
+    if not stuck:
+        lines.append("_No stuck workers._")
+        lines.append("")
+    else:
+        lines.extend(
+            [
+                "| start | end | worker | reason | seconds |",
+                "|-------|-----|--------|--------|---------|",
+            ]
+        )
+        for row in stuck:
+            lines.append(
+                f"| {row.get('start_fmt')} | {row.get('end_fmt')} | {row.get('tag')} | "
+                f"{row.get('reason')} | {row.get('duration_s')} |"
+            )
+        lines.append("")
+    return lines
+
+
+def parse_replay_time(text: str) -> float:
+    """Parse seconds or ``mm:ss`` into in-game seconds."""
+    raw = str(text).strip()
+    if not raw:
+        raise ValueError("empty replay time")
+    if ":" in raw:
+        parts = raw.split(":")
+        if len(parts) != 2:
+            raise ValueError(f"invalid replay time: {text}")
+        return int(parts[0]) * 60 + float(parts[1])
+    return float(raw)
+
+
+def parse_combat_window(text: str) -> Tuple[float, float]:
+    """Parse ``START-END`` where each side is seconds or ``mm:ss``."""
+    raw = str(text).strip()
+    if "-" not in raw:
+        raise ValueError(f"combat window must be START-END: {text}")
+    left, right = raw.split("-", 1)
+    start = parse_replay_time(left)
+    end = parse_replay_time(right)
+    if end < start:
+        raise ValueError(f"combat window ends before it starts: {text}")
+    return start, end
+
+
+def time_in_combat_windows(
+    t: float, windows: Sequence[Tuple[float, float]]
+) -> bool:
+    now = float(t)
+    return any(float(start) <= now <= float(end) for start, end in windows)
+
+
+def _engagement_field(engagement: Any, name: str, default: Any = 0) -> Any:
+    if isinstance(engagement, dict):
+        return engagement.get(name, default)
+    return getattr(engagement, name, default)
+
+
+def engagement_is_heavy_loss(engagement: Any) -> bool:
+    """True when a fight loses a large share of the army or a lot of hit points."""
+    own_lost = float(_engagement_field(engagement, "own_hp_lost", 0.0) or 0.0)
+    start_n = int(_engagement_field(engagement, "own_n_start", 0) or 0)
+    end_n = int(_engagement_field(engagement, "own_n_end", 0) or 0)
+    drop = start_n - end_n
+    if own_lost >= HEAVY_LOSS_HP:
+        return True
+    if drop >= HEAVY_LOSS_ARMY_DROP and own_lost >= 80.0:
+        return True
+    if start_n >= 6 and end_n <= start_n * 0.5 and own_lost >= 80.0:
+        return True
+    return False
+
+
+def heavy_loss_windows(
+    engagements: Sequence[Any],
+    *,
+    pad_s: float = COMBAT_WINDOW_PAD_S,
+) -> List[Dict[str, Any]]:
+    """Fight windows worth a combat-mode pass after the normal report."""
+    out: List[Dict[str, Any]] = []
+    for i, engagement in enumerate(engagements, 1):
+        if not engagement_is_heavy_loss(engagement):
+            continue
+        start = float(_engagement_field(engagement, "start_t", 0.0) or 0.0)
+        end = float(_engagement_field(engagement, "end_t", start) or start)
+        padded_start = max(0.0, start - float(pad_s))
+        padded_end = end + float(pad_s)
+        out.append(
+            {
+                "engagement": i,
+                "start_t": round(padded_start, 2),
+                "end_t": round(padded_end, 2),
+                "start": format_time(padded_start),
+                "end": format_time(padded_end),
+                "own_hp_lost": float(
+                    _engagement_field(engagement, "own_hp_lost", 0.0) or 0.0
+                ),
+                "own_n_start": int(
+                    _engagement_field(engagement, "own_n_start", 0) or 0
+                ),
+                "own_n_end": int(_engagement_field(engagement, "own_n_end", 0) or 0),
+            }
+        )
+    return out
+
+
+def combat_windows_from_report(
+    report: Dict[str, Any],
+    *,
+    engagement_indices: Optional[Sequence[int]] = None,
+    pad_s: float = COMBAT_WINDOW_PAD_S,
+    heavy_only: bool = True,
+) -> List[Tuple[float, float]]:
+    """Build combat windows from a previous normal report."""
+    rows = list(report.get("engagements") or [])
+    chosen: List[Dict[str, Any]] = []
+    if engagement_indices:
+        for idx in engagement_indices:
+            if int(idx) < 1 or int(idx) > len(rows):
+                raise ValueError(f"engagement {idx} is not in the report")
+            chosen.append(rows[int(idx) - 1])
+    else:
+        for row in rows:
+            if heavy_only and not engagement_is_heavy_loss(row):
+                continue
+            chosen.append(row)
+    windows: List[Tuple[float, float]] = []
+    for row in chosen:
+        start = float(row.get("start_t", 0.0) or 0.0)
+        end = float(row.get("end_t", start) or start)
+        windows.append((max(0.0, start - float(pad_s)), end + float(pad_s)))
+    return windows
+
+
+def _combat_num(unit: Any, name: str, default: Optional[float] = None) -> Optional[float]:
+    try:
+        val = getattr(unit, name, default)
+        if val is None:
+            return default
+        return round(float(val), 2)
+    except Exception:
+        return default
+
+
+def _combat_flag(unit: Any, name: str) -> bool:
+    try:
+        return bool(getattr(unit, name, False))
+    except Exception:
+        return False
+
+
+def combat_unit_row(unit: Any, *, side: str) -> Optional[Dict[str, Any]]:
+    """Combat state for one unit: health, cooldown, cloak, burrow, energy, orders."""
+    base = unit_position_row(unit)
+    if base is None:
+        return None
+    cloak = getattr(unit, "cloak", None)
+    cloak_name = getattr(cloak, "name", None)
+    if cloak_name is None and cloak is not None:
+        cloak_name = str(cloak)
+    buffs: List[str] = []
+    try:
+        for buff in list(getattr(unit, "buffs", None) or []):
+            buffs.append(str(getattr(buff, "name", buff)))
+    except Exception:
+        buffs = []
+    try:
+        engaged = int(getattr(unit, "engaged_target_tag", 0) or 0)
+    except (TypeError, ValueError):
+        engaged = 0
+    row = dict(base)
+    row.update(
+        {
+            "side": side,
+            "health": _combat_num(unit, "health"),
+            "health_max": _combat_num(unit, "health_max"),
+            "shield": _combat_num(unit, "shield"),
+            "shield_max": _combat_num(unit, "shield_max"),
+            "energy": _combat_num(unit, "energy"),
+            "energy_max": _combat_num(unit, "energy_max"),
+            "weapon_cooldown": _combat_num(unit, "weapon_cooldown"),
+            "weapon_ready": _combat_flag(unit, "weapon_ready"),
+            "cloak": cloak_name,
+            "cloaked": _combat_flag(unit, "is_cloaked"),
+            "revealed": _combat_flag(unit, "is_revealed"),
+            "burrowed": _combat_flag(unit, "is_burrowed"),
+            "flying": _combat_flag(unit, "is_flying"),
+            "visible": _combat_flag(unit, "is_visible")
+            if hasattr(unit, "is_visible")
+            else True,
+            "hallucination": _combat_flag(unit, "is_hallucination"),
+            "detector": _combat_flag(unit, "is_detector"),
+            "attacking": _combat_flag(unit, "is_attacking"),
+            "moving": _combat_flag(unit, "is_moving"),
+            "idle": _combat_flag(unit, "is_idle"),
+            "engaged_target_tag": engaged,
+            "facing": _combat_num(unit, "facing"),
+            "armor": _combat_num(unit, "armor"),
+            "ground_range": _combat_num(unit, "ground_range"),
+            "air_range": _combat_num(unit, "air_range"),
+            "buffs": buffs,
+            "detect_range": _combat_num(unit, "detect_range"),
+            "radar_range": _combat_num(unit, "radar_range"),
+            "powered": _combat_flag(unit, "is_powered")
+            if hasattr(unit, "is_powered")
+            else None,
+            "cargo_used": _combat_num(unit, "cargo_used"),
+            "passenger_tags": _passenger_tags(unit),
+            "sieged": type_name(unit)
+            in {"SIEGETANKSIEGED", "LIBERATORAG", "WIDOWMINEBURROWED"},
+        }
+    )
+    return row
+
+
+def _passenger_tags(unit: Any) -> List[int]:
+    tags: List[int] = []
+    raw = getattr(unit, "passengers_tags", None)
+    if raw is None:
+        raw = getattr(unit, "passengers", None)
+    try:
+        for item in list(raw or []):
+            tag = getattr(item, "tag", item)
+            tags.append(int(tag))
+    except Exception:
+        return []
+    return sorted(tags)
+
+
+_LIBERATOR_SIEGE_EFFECTS = {
+    "LIBERATORTARGETMORPHDELAYPERSISTENT",
+    "LIBERATORTARGETMORPHPERSISTENT",
+}
+
+
+def _effect_name(effect: Any) -> str:
+    ident = getattr(effect, "id", effect)
+    name = getattr(ident, "name", None)
+    if name:
+        return str(name)
+    return str(ident)
+
+
+def combat_effect_row(effect: Any) -> Optional[Dict[str, Any]]:
+    """One map effect: bile, scan, storm, liberator zone, and similar."""
+    try:
+        positions = []
+        for point in list(getattr(effect, "positions", None) or []):
+            if hasattr(point, "x"):
+                positions.append([round(float(point.x), 2), round(float(point.y), 2)])
+            elif isinstance(point, (list, tuple)) and len(point) >= 2:
+                positions.append([round(float(point[0]), 2), round(float(point[1]), 2)])
+        name = _effect_name(effect)
+        alliance = getattr(effect, "alliance", None)
+        alliance_name = getattr(alliance, "name", None)
+        if alliance_name is None and alliance is not None:
+            alliance_name = str(alliance)
+        owner = getattr(effect, "owner", None)
+        try:
+            owner_i = int(owner) if owner is not None else None
+        except (TypeError, ValueError):
+            owner_i = None
+        radius = getattr(effect, "radius", None)
+        try:
+            radius_f = round(float(radius), 2) if radius is not None else None
+        except (TypeError, ValueError):
+            radius_f = None
+        return {
+            "name": name,
+            "alliance": alliance_name,
+            "owner": owner_i,
+            "mine": bool(getattr(effect, "is_mine", False)),
+            "enemy": bool(getattr(effect, "is_enemy", False)),
+            "radius": radius_f,
+            "positions": positions,
+            "liberator_siege": name in _LIBERATOR_SIEGE_EFFECTS,
+        }
+    except Exception:
+        return None
+
+
+def combat_liberator_sieges(
+    units: Sequence[Any],
+    effects: Sequence[Dict[str, Any]],
+    *,
+    side: str,
+) -> List[Dict[str, Any]]:
+    """Defender-mode Liberators with the siege zone they are covering."""
+    zones = [row for row in effects if row.get("liberator_siege")]
+    out: List[Dict[str, Any]] = []
+    for unit in units:
+        if type_name(unit) != "LIBERATORAG":
+            continue
+        base = unit_position_row(unit)
+        if base is None:
+            continue
+        ux = float(base["x"])
+        uy = float(base["y"])
+        nearest = None
+        nearest_d = None
+        for zone in zones:
+            for pos in zone.get("positions") or []:
+                dist = math.hypot(ux - float(pos[0]), uy - float(pos[1]))
+                if nearest_d is None or dist < nearest_d:
+                    nearest_d = dist
+                    nearest = zone
+        out.append(
+            {
+                "tag": base.get("tag"),
+                "side": side,
+                "x": base.get("x"),
+                "y": base.get("y"),
+                "zone_positions": list((nearest or {}).get("positions") or []),
+                "zone_radius": (nearest or {}).get("radius"),
+                "zone_name": (nearest or {}).get("name"),
+            }
+        )
+    return out
+
+
+def combat_power_sources(sources: Sequence[Any]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for source in sources or []:
+        pos = getattr(source, "position", source)
+        try:
+            if hasattr(pos, "x"):
+                x, y = round(float(pos.x), 2), round(float(pos.y), 2)
+            else:
+                x = round(float(getattr(source, "x", pos[0])), 2)
+                y = round(float(getattr(source, "y", pos[1])), 2)
+            radius = getattr(source, "radius", None)
+            rows.append(
+                {
+                    "x": x,
+                    "y": y,
+                    "radius": None if radius is None else round(float(radius), 2),
+                    "tag": getattr(source, "unit_tag", getattr(source, "tag", None)),
+                }
+            )
+        except Exception:
+            continue
+    return rows
+
+
+_TERRAN_INFANTRY = frozenset(
+    {"MARINE", "MARAUDER", "GHOST", "REAPER", "SCV"}
+)
+_TERRAN_VEHICLE = frozenset(
+    {
+        "HELLBAT",
+        "HELLION",
+        "HELLIONTANK",
+        "SIEGETANK",
+        "SIEGETANKSIEGED",
+        "THOR",
+        "THORAP",
+        "CYCLONE",
+        "WIDOWMINE",
+        "WIDOWMINEBURROWED",
+    }
+)
+_TERRAN_AIR = frozenset(
+    {
+        "MEDIVAC",
+        "BANSHEE",
+        "RAVEN",
+        "BATTLECRUISER",
+        "LIBERATOR",
+        "LIBERATORAG",
+        "VIKINGFIGHTER",
+        "VIKINGASSAULT",
+    }
+)
+_ZERG_MELEE = frozenset({"ZERGLING", "BANELING", "ULTRALISK", "BROODLING"})
+_ZERG_MISSILE = frozenset(
+    {"ROACH", "HYDRALISK", "LURKER", "LURKERMP", "LURKERMPBURROWED", "QUEEN", "RAVAGER"}
+)
+_ZERG_AIR = frozenset(
+    {"MUTALISK", "CORRUPTOR", "BROODLORD", "VIPER", "OVERLORD", "OVERSEER"}
+)
+_PROTOSS_AIR = frozenset(
+    {
+        "PHOENIX",
+        "VOIDRAY",
+        "CARRIER",
+        "TEMPEST",
+        "ORACLE",
+        "WARPPRISM",
+        "WARPPRISMPHASING",
+        "MOTHERSHIP",
+        "OBSERVER",
+    }
+)
+
+
+def _enemy_upgrade_group(unit: Any, kind: str) -> str:
+    """Name the upgrade track that this unit's level belongs to."""
+    name = type_name(unit)
+    flying = bool(getattr(unit, "is_flying", False))
+    structure = bool(getattr(unit, "is_structure", False))
+    if kind == "shield":
+        return "plasma shields"
+    if structure:
+        return "building armor" if kind == "armor" else "structure weapons"
+    if name in _TERRAN_INFANTRY:
+        return "infantry weapons" if kind == "attack" else "infantry armor"
+    if name in _TERRAN_VEHICLE:
+        return "vehicle weapons" if kind == "attack" else "vehicle armor"
+    if name in _TERRAN_AIR or (flying and name in _TERRAN_AIR):
+        return "ship weapons" if kind == "attack" else "ship armor"
+    if name in _ZERG_MELEE and kind == "attack":
+        return "melee attacks"
+    if name in _ZERG_MISSILE and kind == "attack":
+        return "missile attacks"
+    if name in _ZERG_AIR or (flying and name in {"MUTALISK", "CORRUPTOR", "BROODLORD", "VIPER"}):
+        return "flyer attacks" if kind == "attack" else "flyer carapace"
+    if name in _ZERG_MELEE or name in _ZERG_MISSILE or name in {"DRONE", "INFESTOR", "SWARMHOSTMP", "ULTRALISK"}:
+        return "ground carapace" if kind == "armor" else "zerg weapons"
+    if name in _PROTOSS_AIR or flying:
+        return "air weapons" if kind == "attack" else "air armor"
+    if kind == "attack":
+        return "ground weapons"
+    if kind == "armor":
+        return "ground armor"
+    return kind
+
+
+def note_enemy_upgrade_detections(
+    seen: Dict[str, Dict[str, Any]],
+    units: Sequence[Any],
+    t: float,
+) -> None:
+    """Remember the first time each enemy upgrade level is seen on a visible unit."""
+
+    def _remember(key: str, row: Dict[str, Any]) -> None:
+        if key not in seen:
+            seen[key] = row
+
+    for unit in units:
+        if hasattr(unit, "is_visible") and not bool(getattr(unit, "is_visible", False)):
+            continue
+        name = type_name(unit)
+        for kind, attr in (
+            ("attack", "attack_upgrade_level"),
+            ("armor", "armor_upgrade_level"),
+            ("shield", "shield_upgrade_level"),
+        ):
+            try:
+                level = int(getattr(unit, attr, 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if level <= 0:
+                continue
+            group = _enemy_upgrade_group(unit, kind)
+            key = f"{group}+{level}"
+            _remember(
+                key,
+                {
+                    "upgrade": f"{group} +{level}",
+                    "kind": kind,
+                    "level": level,
+                    "unit": name,
+                    "t": round(float(t), 2),
+                    "t_fmt": format_time(float(t)),
+                },
+            )
+        if name == "MARINE":
+            try:
+                health_max = float(getattr(unit, "health_max", 0) or 0)
+            except (TypeError, ValueError):
+                health_max = 0.0
+            if health_max >= 55.0:
+                _remember(
+                    "combat shield",
+                    {
+                        "upgrade": "combat shield",
+                        "kind": "health",
+                        "level": 1,
+                        "unit": name,
+                        "t": round(float(t), 2),
+                        "t_fmt": format_time(float(t)),
+                    },
+                )
+
+
+_OWN_DEFENSE_TYPES = {
+    "SPINECRAWLER",
+    "SPORECRAWLER",
+    "BUNKER",
+    "PHOTONCANNON",
+    "SHIELDBATTERY",
+}
+
+
+def combat_frame(
+    t: float,
+    loop: int,
+    *,
+    own_units: Sequence[Any],
+    own_structures: Sequence[Any],
+    enemy_units: Sequence[Any],
+    enemy_structures: Sequence[Any],
+    effects: Optional[Sequence[Any]] = None,
+    power_sources: Optional[Sequence[Any]] = None,
+) -> Dict[str, Any]:
+    """One dense combat snapshot."""
+
+    def _rows(units: Sequence[Any], side: str, pred=None) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for unit in units:
+            if pred is not None and not pred(unit):
+                continue
+            row = combat_unit_row(unit, side=side)
+            if row is not None:
+                out.append(row)
+        return out
+
+    effect_rows = []
+    for effect in list(effects or []):
+        row = combat_effect_row(effect)
+        if row is not None:
+            effect_rows.append(row)
+    own_rows_units = list(own_units) + list(own_structures)
+    enemy_rows_units = list(enemy_units) + list(enemy_structures)
+    return {
+        "t": round(float(t), 2),
+        "t_fmt": format_time(float(t)),
+        "loop": int(loop),
+        "own": _rows(
+            own_units, "own", lambda u: is_army_unit(u) or is_worker(u)
+        ),
+        "own_defense": _rows(
+            own_structures,
+            "own",
+            lambda u: type_name(u) in _OWN_DEFENSE_TYPES,
+        ),
+        "enemy": _rows(enemy_units, "enemy"),
+        "enemy_structures": _rows(enemy_structures, "enemy"),
+        "effects": effect_rows,
+        "liberator_sieges": combat_liberator_sieges(own_rows_units, effect_rows, side="own")
+        + combat_liberator_sieges(enemy_rows_units, effect_rows, side="enemy"),
+        "power_sources": combat_power_sources(list(power_sources or [])),
+    }
+
+
+def note_combat_disappearances(
+    previous: Optional[Dict[str, Any]],
+    frame: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Units present on the previous combat frame and missing now."""
+    if not previous:
+        return []
+    now: Set[int] = set()
+    for key in ("own", "own_defense", "enemy", "enemy_structures"):
+        for row in frame.get(key) or []:
+            tag = row.get("tag")
+            if tag is None:
+                continue
+            try:
+                now.add(int(tag))
+            except (TypeError, ValueError):
+                continue
+    gone: List[Dict[str, Any]] = []
+    for key in ("own", "own_defense", "enemy", "enemy_structures"):
+        for row in previous.get(key) or []:
+            tag = row.get("tag")
+            if tag is None:
+                continue
+            try:
+                tag_i = int(tag)
+            except (TypeError, ValueError):
+                continue
+            if tag_i in now:
+                continue
+            gone.append(
+                {
+                    "tag": tag_i,
+                    "type": row.get("type"),
+                    "side": row.get("side"),
+                    "health": row.get("health"),
+                    "x": row.get("x"),
+                    "y": row.get("y"),
+                    "t_fmt": frame.get("t_fmt"),
+                }
+            )
+    return gone
+
+
+def _map_name_from_replay(replay_name: str) -> Optional[str]:
+    """Map stem stored in a matrix replay file name, if present."""
+    parts = Path(str(replay_name)).stem.split("__")
+    if len(parts) >= 5:
+        return parts[4]
+    return None
+
+
 def format_time(t: float) -> str:
     m = int(t // 60)
     s = int(t % 60)
@@ -2401,6 +3861,16 @@ def write_report(
     teacher_player_id: int = 1,
     composition_timeline: Optional[Sequence[Dict[str, Any]]] = None,
     upgrade_timeline: Optional[Sequence[Dict[str, Any]]] = None,
+    position_timeline: Optional[Sequence[Dict[str, Any]]] = None,
+    map_landmarks: Optional[Dict[str, Any]] = None,
+    enemy_buildings_seen: Optional[Sequence[Dict[str, Any]]] = None,
+    combat_frames: Optional[Sequence[Dict[str, Any]]] = None,
+    combat_disappeared: Optional[Sequence[Dict[str, Any]]] = None,
+    combat_windows: Optional[Sequence[Tuple[float, float]]] = None,
+    enemy_upgrade_detections: Optional[Sequence[Dict[str, Any]]] = None,
+    economy_samples: Optional[Sequence[Dict[str, Any]]] = None,
+    economy_stuck: Optional[Sequence[Dict[str, Any]]] = None,
+    economy_windows: Optional[Sequence[Tuple[float, float]]] = None,
 ) -> Dict[str, Any]:
     flags = diagnose_game(samples, engagements)
     chat_summary = summarize_chat(
@@ -2509,6 +3979,26 @@ def write_report(
         "post_switch_eco": post_switch_eco,
         "curve": list(curve),
         "composition_timeline": list(composition_timeline or []),
+        "position_timeline": list(position_timeline or []),
+        "map_landmarks": dict(map_landmarks or {}),
+        "map_name": (map_landmarks or {}).get("map_file")
+        or (map_landmarks or {}).get("map_name")
+        or _map_name_from_replay(replay_path.name),
+        "enemy_buildings_seen": list(enemy_buildings_seen or []),
+        "heavy_loss_windows": heavy_loss_windows(engagements),
+        "combat_windows": [
+            {"start_t": round(float(a), 2), "end_t": round(float(b), 2)}
+            for a, b in (combat_windows or [])
+        ],
+        "combat_frame_count": len(list(combat_frames or [])),
+        "combat_disappeared": list(combat_disappeared or []),
+        "enemy_upgrade_detections": list(enemy_upgrade_detections or []),
+        "economy_sample_count": len(list(economy_samples or [])),
+        "economy_stuck": list(economy_stuck or []),
+        "economy_windows": [
+            {"start_t": round(float(a), 2), "end_t": round(float(b), 2)}
+            for a, b in (economy_windows or [])
+        ],
         "upgrade_timeline": list(upgrade_timeline or []),
         "all_upgrades": [
             str(row.get("name"))
@@ -2520,10 +4010,22 @@ def write_report(
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
+    map_label = (
+        (map_landmarks or {}).get("map_file")
+        or (map_landmarks or {}).get("map_name")
+        or _map_name_from_replay(replay_path.name)
+    )
     lines = [
         f"# Combat report: `{replay_path.name}`",
         "",
         f"- result: **{result}**",
+        f"- map: `{map_label}`" if map_label else "- map: unknown",
+        (
+            "- static map crop: "
+            f"`python tools/map_crop.py --map {map_label} --center X,Y --radius 16`"
+            if map_label
+            else "- static map crop: `python tools/map_crop.py --map MAP --center X,Y --radius 16`"
+        ),
         f"- engagements: **{len(engagements)}**",
         f"- teacher combat chat lines: **{chat_summary.get('teacher_combat_count', 0)}**",
         f"- idle_with_army: **{idle_s}s**",
@@ -2656,6 +4158,109 @@ def write_report(
                 "",
             ]
         )
+    heavy = heavy_loss_windows(engagements)
+    if heavy:
+        lines.extend(
+            [
+                "## Heavy army losses",
+                "",
+                "These fights lost a large share of the army. Re-run combat mode to record health, weapon cooldown, cloak, burrow, energy, and orders.",
+                "",
+            ]
+        )
+        for row in heavy:
+            lines.append(
+                f"- engagement #{row['engagement']}: {row['start']}–{row['end']} "
+                f"(army {row['own_n_start']} → {row['own_n_end']}, "
+                f"own HP lost {row['own_hp_lost']})"
+            )
+        report_json = out_json.name
+        lines.extend(
+            [
+                "",
+                "Suggested combat pass:",
+                "",
+                f"`python tools/analyze_teacher_replay.py {replay_path} --combat --from-report {out_json}`",
+                "",
+                f"Or one fight: `--combat --from-report {report_json} --combat-engagement {heavy[0]['engagement']}`",
+                "",
+            ]
+        )
+    if combat_frames:
+        lines.extend(
+            [
+                "## Combat recording",
+                "",
+                f"Frames: **{len(list(combat_frames))}**. Full unit state is in `{out_json.stem}.combat.json`.",
+                "",
+                "| t | own | enemy | disappeared | effects |",
+                "|---|-----|-------|-------------|--------|",
+            ]
+        )
+        disappeared_by_t: Dict[str, int] = {}
+        for row in combat_disappeared or []:
+            key = str(row.get("t_fmt") or "")
+            disappeared_by_t[key] = disappeared_by_t.get(key, 0) + 1
+        # Keep the markdown small: one row per second.
+        seen_sec: Set[str] = set()
+        for frame in combat_frames:
+            key = str(frame.get("t_fmt") or "")
+            if key in seen_sec:
+                continue
+            seen_sec.add(key)
+            effect_names = sorted(
+                {
+                    str(row.get("name") or "")
+                    for row in list(frame.get("effects") or [])
+                    if row.get("name")
+                }
+            )
+            lines.append(
+                f"| {key} | {len(frame.get('own') or [])} | "
+                f"{len(frame.get('enemy') or [])} | "
+                f"{disappeared_by_t.get(key, 0)} | "
+                f"{', '.join(effect_names) if effect_names else '-'} |"
+            )
+        lines.append("")
+        if combat_disappeared:
+            lines.extend(
+                [
+                    "Disappeared units (died or left vision):",
+                    "",
+                    "| t | side | type | health | x | y |",
+                    "|---|------|------|--------|---|---|",
+                ]
+            )
+            for row in list(combat_disappeared)[:200]:
+                lines.append(
+                    f"| {row.get('t_fmt')} | {row.get('side')} | {row.get('type')} | "
+                    f"{row.get('health')} | {row.get('x')} | {row.get('y')} |"
+                )
+            lines.append("")
+        detections = list(enemy_upgrade_detections or [])
+        lines.extend(
+            [
+                "Enemy upgrades, first time each level was seen:",
+                "",
+            ]
+        )
+        if not detections:
+            lines.append("_No enemy upgrade detected._")
+            lines.append("")
+        else:
+            lines.extend(
+                [
+                    "| t | upgrade | seen on |",
+                    "|---|---------|---------|",
+                ]
+            )
+            for row in detections:
+                lines.append(
+                    f"| {row.get('t_fmt')} | {row.get('upgrade')} | {row.get('unit')} |"
+                )
+            lines.append("")
+    if economy_samples is not None:
+        lines.extend(economy_markdown_lines(economy_samples, economy_stuck or []))
     timeline = list(composition_timeline or [])
     lines.extend(
         [
@@ -2679,6 +4284,86 @@ def write_report(
             lines.append(
                 f"| {row.get('t_fmt', '-')} | `{row.get('units') or {}}` | "
                 f"`{row.get('upgrades') or []}` | `{row.get('researching') or []}` |"
+            )
+        lines.append("")
+
+    if map_landmarks:
+        landmarks = map_landmarks
+        lines.extend(
+            [
+                "## Map landmarks",
+                "",
+                "Recorded once: starts, main ramps, and every expansion location.",
+                "",
+                f"- own start: `{landmarks.get('own_start')}`",
+                f"- enemy starts: `{landmarks.get('enemy_starts')}`",
+                f"- enemy main: `{landmarks.get('enemy_main')}`",
+                f"- own main ramp: `{landmarks.get('own_main_ramp')}`",
+                f"- enemy main ramp: `{landmarks.get('enemy_main_ramp')}`",
+                f"- expansions: `{landmarks.get('expansions')}`",
+                f"- ramps: `{landmarks.get('ramps')}`",
+                "",
+                "The full static map stays in `data/static_maps`. "
+                "Fetch a crop when terrain, ramps, cliffs, or resources matter.",
+                "",
+            ]
+        )
+    if enemy_buildings_seen:
+        lines.extend(
+            [
+                "## Enemy buildings seen",
+                "",
+                "Last known position of each enemy building that entered vision.",
+                "",
+                "| type | x | y | first seen | last seen |",
+                "|------|---|---|------------|-----------|",
+            ]
+        )
+        for row in enemy_buildings_seen:
+            lines.append(
+                f"| {row.get('type')} | {row.get('x')} | {row.get('y')} | "
+                f"{row.get('first_seen')} | {row.get('last_seen')} |"
+            )
+        lines.append("")
+
+    if position_timeline:
+        lines.extend(
+            [
+                "## Unit positions (detailed)",
+                "",
+                "Own army, visible enemy units, and visible enemy buildings, about once per in-game second. Full coordinates are in the JSON report.",
+                "",
+                "| t | army | centroid | nearest main | enemy units | enemy buildings | enemy main |",
+                "|---|------|----------|--------------|-------------|-----------------|------------|",
+            ]
+        )
+        for row in position_timeline:
+            army = list(row.get("own_army") or [])
+            if not army:
+                continue
+            xs = [float(u["x"]) for u in army if "x" in u]
+            ys = [float(u["y"]) for u in army if "y" in u]
+            if not xs:
+                continue
+            cx = round(sum(xs) / len(xs), 1)
+            cy = round(sum(ys) / len(ys), 1)
+            main = row.get("enemy_main")
+            nearest = None
+            if isinstance(main, (list, tuple)) and len(main) >= 2:
+                nearest = round(
+                    min(
+                        math.hypot(float(u["x"]) - float(main[0]), float(u["y"]) - float(main[1]))
+                        for u in army
+                    ),
+                    1,
+                )
+            types = Counter(str(u.get("type") or "?") for u in army)
+            enemy_n = len(list(row.get("enemy_units") or []))
+            building_n = len(list(row.get("enemy_structures") or []))
+            lines.append(
+                f"| {row.get('t_fmt', '-')} | `{dict(types)}` | {cx},{cy} | "
+                f"{nearest if nearest is not None else '-'} | {enemy_n} | "
+                f"{building_n} | `{main}` |"
             )
         lines.append("")
 
@@ -2807,6 +4492,11 @@ def analyze_replay_with_sc2(
     *,
     observed_id: int = 1,
     sc2path: Optional[str] = None,
+    detailed: bool = False,
+    combat: bool = False,
+    combat_windows: Optional[Sequence[Tuple[float, float]]] = None,
+    economy: bool = False,
+    economy_windows: Optional[Sequence[Tuple[float, float]]] = None,
 ) -> Dict[str, Any]:
     """Launch SC2 observer and build a combat report for one replay."""
     from sc2.data import Result
@@ -2825,9 +4515,22 @@ def analyze_replay_with_sc2(
     samples: List[Sample] = []
     curve: List[Dict[str, Any]] = []
     composition_timeline: List[Dict[str, Any]] = []
+    position_timeline: List[Dict[str, Any]] = []
+    combat_frames: List[Dict[str, Any]] = []
+    combat_disappeared: List[Dict[str, Any]] = []
+    last_combat_frame: List[Optional[Dict[str, Any]]] = [None]
+    last_contact_t: List[Optional[float]] = [None]
+    active_windows = list(combat_windows or [])
+    map_landmarks_box: List[Optional[Dict[str, Any]]] = [None]
+    enemy_buildings_seen: Dict[int, Dict[str, Any]] = {}
     last_composition_t: List[Optional[float]] = [None]
     upgrade_timeline: List[Dict[str, Any]] = []
     seen_upgrades: Set[str] = set()
+    enemy_upgrade_seen: Dict[str, Dict[str, Any]] = {}
+    economy_samples: List[Dict[str, Any]] = []
+    economy_state = new_economy_state()
+    economy_stuck: List[Dict[str, Any]] = []
+    active_economy_windows = list(economy_windows or [])
     chat_events: List[ChatEvent] = []
     end_result: List[Optional[str]] = [None]
     enemy_main: List[Optional[Tuple[float, float]]] = [None]
@@ -2862,7 +4565,13 @@ def analyze_replay_with_sc2(
         async def on_start(self) -> None:
             # Faster than frame-by-frame; samples still hit every ~16 loops.
             try:
-                self.client.game_step = SAMPLE_EVERY_LOOPS
+                if combat:
+                    step = COMBAT_SAMPLE_EVERY_LOOPS
+                elif economy:
+                    step = ECONOMY_SAMPLE_EVERY_LOOPS
+                else:
+                    step = SAMPLE_EVERY_LOOPS
+                self.client.game_step = step
             except Exception:
                 pass
             self._ensure_replay_speed_8x()
@@ -2892,6 +4601,118 @@ def analyze_replay_with_sc2(
                     continue
                 seen_chat.add(key)
                 chat_events.append(ev)
+
+            if combat:
+                now_t = float(getattr(self, "time", 0.0) or 0.0)
+                note_enemy_upgrade_detections(
+                    enemy_upgrade_seen,
+                    list(getattr(self, "enemy_units", []) or [])
+                    + list(getattr(self, "enemy_structures", []) or []),
+                    now_t,
+                )
+                record_combat = False
+                if active_windows:
+                    record_combat = time_in_combat_windows(now_t, active_windows)
+                else:
+                    own_army_now = [u for u in self.units if is_army_unit(u)]
+                    enemy_now = [
+                        u
+                        for u in list(self.enemy_units) + list(self.enemy_structures)
+                        if is_combatant(u)
+                    ]
+                    own_c_now = centroid_xy(own_army_now)
+                    local_enemy_now = units_near(
+                        enemy_now, own_c_now, CONTACT_RADIUS
+                    )
+                    in_contact = contact_active(
+                        len(own_army_now),
+                        len(local_enemy_now),
+                        min_own=MIN_OWN_ARMY,
+                    )
+                    if in_contact:
+                        last_contact_t[0] = now_t
+                        record_combat = True
+                    elif (
+                        last_contact_t[0] is not None
+                        and now_t - float(last_contact_t[0]) <= COMBAT_CONTACT_TAIL_S
+                    ):
+                        record_combat = True
+                if record_combat:
+                    frame = combat_frame(
+                        now_t,
+                        loop,
+                        own_units=list(getattr(self, "units", []) or []),
+                        own_structures=list(getattr(self, "structures", []) or []),
+                        enemy_units=list(getattr(self, "enemy_units", []) or []),
+                        enemy_structures=list(
+                            getattr(self, "enemy_structures", []) or []
+                        ),
+                        effects=list(
+                            getattr(getattr(self, "state", None), "effects", None) or []
+                        ),
+                        power_sources=list(
+                            getattr(
+                                getattr(
+                                    getattr(self, "state", None),
+                                    "psionic_matrix",
+                                    None,
+                                ),
+                                "sources",
+                                None,
+                            )
+                            or []
+                        ),
+                    )
+                    combat_disappeared.extend(
+                        note_combat_disappearances(last_combat_frame[0], frame)
+                    )
+                    last_combat_frame[0] = frame
+                    combat_frames.append(frame)
+
+            if economy and loop % ECONOMY_SAMPLE_EVERY_LOOPS == 0:
+                now_t = float(getattr(self, "time", 0.0) or 0.0)
+                if time_in_economy_windows(now_t, active_economy_windows or None):
+                    halls = [
+                        u
+                        for u in list(getattr(self, "structures", []) or [])
+                        if is_own_townhall(u)
+                    ]
+                    if not halls:
+                        halls = [
+                            u
+                            for u in list(getattr(self, "units", []) or [])
+                            if is_own_townhall(u)
+                        ]
+                    extractors_now = [
+                        u
+                        for u in list(getattr(self, "structures", []) or [])
+                        if type_name(u) in {"EXTRACTOR", "REFINERY", "ASSIMILATOR"}
+                        and bool(getattr(u, "is_ready", True))
+                    ]
+                    score = getattr(getattr(self, "state", None), "score", None)
+                    supply_used, supply_cap = read_supply(self)
+                    economy_samples.append(
+                        economy_snapshot(
+                            now_t,
+                            loop,
+                            workers=[
+                                u
+                                for u in list(getattr(self, "units", []) or [])
+                                if is_worker(u)
+                            ],
+                            townhalls=halls,
+                            minerals=list(getattr(self, "mineral_field", None) or []),
+                            extractors=extractors_now,
+                            geysers=list(getattr(self, "vespene_geyser", None) or []),
+                            minerals_bank=int(getattr(self, "minerals", 0) or 0),
+                            vespene_bank=int(getattr(self, "vespene", 0) or 0),
+                            supply_used=int(supply_used),
+                            supply_cap=int(supply_cap),
+                            mineral_income=getattr(score, "collection_rate_minerals", None),
+                            gas_income=getattr(score, "collection_rate_vespene", None),
+                            state=economy_state,
+                        )
+                    )
 
             if loop % SAMPLE_EVERY_LOOPS != 0 and iteration != 0:
                 return
@@ -3089,6 +4910,36 @@ def analyze_replay_with_sc2(
                 ),
             )
             samples.append(sample)
+            if detailed:
+                own_pos = getattr(self, "start_location", None)
+                own_xy = None
+                if own_pos is not None:
+                    try:
+                        own_xy = (round(float(own_pos.x), 1), round(float(own_pos.y), 1))
+                    except (TypeError, ValueError, AttributeError):
+                        own_xy = None
+                landmarks = collect_map_landmarks(self, enemy_main[0])
+                if map_landmarks_box[0] is None or (
+                    not (map_landmarks_box[0] or {}).get("expansions")
+                    and landmarks.get("expansions")
+                ):
+                    map_landmarks_box[0] = landmarks
+                snap = position_snapshot(
+                    float(self.time),
+                    own_units=list(getattr(self, "units", []) or []),
+                    enemy_units=list(getattr(self, "enemy_units", []) or []),
+                    enemy_structures=list(
+                        getattr(self, "enemy_structures", []) or []
+                    ),
+                    enemy_main=enemy_main[0],
+                    own_start=own_xy,
+                )
+                note_enemy_buildings_seen(
+                    enemy_buildings_seen,
+                    list(snap.get("enemy_structures") or []),
+                    str(snap.get("t_fmt") or ""),
+                )
+                position_timeline.append(snap)
             note_new_upgrades(
                 upgrade_timeline, seen_upgrades, upgrades, float(self.time)
             )
@@ -3155,8 +5006,11 @@ def analyze_replay_with_sc2(
         )
     )
 
+    if economy:
+        last_t = float(economy_samples[-1]["t"]) if economy_samples else 0.0
+        economy_stuck = finalize_economy_stuck(economy_state, last_t)
     engagements = build_engagements(samples)
-    return write_report(
+    report = write_report(
         replay_path=replay_path,
         result=end_result[0],
         samples=samples,
@@ -3168,7 +5022,61 @@ def analyze_replay_with_sc2(
         teacher_player_id=player_id,
         composition_timeline=composition_timeline,
         upgrade_timeline=upgrade_timeline,
+        position_timeline=position_timeline,
+        map_landmarks=map_landmarks_box[0],
+        enemy_buildings_seen=list(enemy_buildings_seen.values()),
+        combat_frames=combat_frames,
+        combat_disappeared=combat_disappeared,
+        combat_windows=active_windows,
+        enemy_upgrade_detections=sorted(
+            enemy_upgrade_seen.values(),
+            key=lambda row: (float(row.get("t") or 0.0), str(row.get("upgrade") or "")),
+        ),
+        economy_samples=economy_samples if economy else None,
+        economy_stuck=economy_stuck if economy else None,
+        economy_windows=active_economy_windows,
     )
+    if economy:
+        economy_path = out_dir / f"{stem}.economy.json"
+        economy_path.write_text(
+            json.dumps(
+                {
+                    "replay_name": replay_path.name,
+                    "windows": [
+                        {"start_t": round(float(a), 2), "end_t": round(float(b), 2)}
+                        for a, b in active_economy_windows
+                    ],
+                    "samples": economy_samples,
+                    "stuck": economy_stuck,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    if combat:
+        combat_path = out_dir / f"{stem}.combat.json"
+        combat_path.write_text(
+            json.dumps(
+                {
+                    "replay_name": replay_path.name,
+                    "map_name": report.get("map_name"),
+                    "static_map_crop": (
+                        "python tools/map_crop.py --map "
+                        f"{report.get('map_name')} --center X,Y --radius 16"
+                    ),
+                    "windows": [
+                        {"start_t": round(float(a), 2), "end_t": round(float(b), 2)}
+                        for a, b in active_windows
+                    ],
+                    "frames": combat_frames,
+                    "disappeared": combat_disappeared,
+                    "enemy_upgrade_detections": report.get("enemy_upgrade_detections") or [],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    return report
 
 
 def collect_replays(path: Path) -> List[Path]:
@@ -3201,7 +5109,116 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=1,
         help="Player id to observe (Teacher is player 1 in matrix replays)",
     )
+    p.add_argument(
+        "--detailed",
+        action="store_true",
+        help="Also record unit positions and orders about once per in-game second",
+    )
+    p.add_argument(
+        "--combat",
+        action="store_true",
+        help="Record dense combat state for selected fight windows",
+    )
+    p.add_argument(
+        "--combat-start",
+        default=None,
+        help="Combat window start, seconds or mm:ss",
+    )
+    p.add_argument(
+        "--combat-end",
+        default=None,
+        help="Combat window end, seconds or mm:ss",
+    )
+    p.add_argument(
+        "--combat-window",
+        action="append",
+        default=[],
+        help="Combat window START-END, seconds or mm:ss. Repeat for several fights",
+    )
+    p.add_argument(
+        "--combat-engagement",
+        action="append",
+        type=int,
+        default=[],
+        help="1-based engagement number from --from-report. Repeat to select several",
+    )
+    p.add_argument(
+        "--from-report",
+        type=Path,
+        default=None,
+        help="Previous normal JSON report. Combat mode then records heavy-loss fights",
+    )
+    p.add_argument(
+        "--economy",
+        action="store_true",
+        help="Record dense economy state: saturation, gas, cargo, and income",
+    )
+    p.add_argument(
+        "--economy-start",
+        default=None,
+        help="Economy window start, seconds or mm:ss",
+    )
+    p.add_argument(
+        "--economy-end",
+        default=None,
+        help="Economy window end, seconds or mm:ss",
+    )
+    p.add_argument(
+        "--economy-window",
+        action="append",
+        default=[],
+        help="Economy window START-END, seconds or mm:ss. Repeat for several spans",
+    )
     args = p.parse_args(argv)
+
+    combat = bool(args.combat or args.combat_start or args.combat_window)
+    combat_windows: List[Tuple[float, float]] = []
+    try:
+        if args.combat_start is not None or args.combat_end is not None:
+            if args.combat_start is None or args.combat_end is None:
+                raise ValueError("--combat-start and --combat-end must be used together")
+            start = parse_replay_time(args.combat_start)
+            end = parse_replay_time(args.combat_end)
+            if end < start:
+                raise ValueError("combat window ends before it starts")
+            combat_windows.append((start, end))
+        for raw in args.combat_window or []:
+            combat_windows.append(parse_combat_window(raw))
+        if args.from_report is not None and not combat_windows:
+            report_data = json.loads(Path(args.from_report).read_text(encoding="utf-8"))
+            combat_windows = combat_windows_from_report(
+                report_data,
+                engagement_indices=args.combat_engagement or None,
+                heavy_only=not bool(args.combat_engagement),
+            )
+            combat = bool(combat_windows)
+            if not combat_windows:
+                print(
+                    "No heavy army loss windows in the previous report.",
+                    file=sys.stderr,
+                )
+        elif args.combat_engagement and args.from_report is None:
+            raise ValueError("--combat-engagement requires --from-report")
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    economy = bool(args.economy or args.economy_start or args.economy_window)
+    economy_windows: List[Tuple[float, float]] = []
+    try:
+        if args.economy_start is not None or args.economy_end is not None:
+            if args.economy_start is None or args.economy_end is None:
+                raise ValueError("--economy-start and --economy-end must be used together")
+            start = parse_replay_time(args.economy_start)
+            end = parse_replay_time(args.economy_end)
+            if end < start:
+                raise ValueError("economy window ends before it starts")
+            economy_windows.append((start, end))
+        for raw in args.economy_window or []:
+            economy_windows.append(parse_economy_window(raw))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
     try:
         replays = collect_replays(Path(args.path))
@@ -3223,6 +5240,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     out_dir,
                     observed_id=int(args.observed_id),
                     sc2path=args.sc2path,
+                    detailed=bool(args.detailed),
+                    combat=combat,
+                    combat_windows=combat_windows or None,
+                    economy=economy,
+                    economy_windows=economy_windows or None,
                 )
             )
             print(f"  → {out_dir / (rp.stem + '.md')}", flush=True)
